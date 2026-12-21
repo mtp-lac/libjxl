@@ -2554,6 +2554,7 @@ JxlEncoderStatus JxlEncoderAddJPEGFrame(
   jxl::JxlEncoderChunkedFrameAdapter frame_data(
       xsize, ysize, frame_settings->enc->metadata.m.num_extra_channels);
   frame_data.SetJPEGData(std::move(jpeg_data));
+  frame_data.SetCanStreamJpeg(can_stream_jpeg);
 
   // JxlEncoderQueuedFrame is a struct with no constructors, so we use the
   // default move constructor there.
@@ -2567,7 +2568,6 @@ JxlEncoderStatus JxlEncoderAddJPEGFrame(
   queued_frame->ec_initialized.resize(
       frame_settings->enc->metadata.m.num_extra_channels);
   queued_frame->jpeg_metadata = std::move(jpeg_metadata);
-  queued_frame->can_stream_jpeg = can_stream_jpeg;
 
   QueueFrame(frame_settings, queued_frame);
   return JxlErrorOrStatus::Success();

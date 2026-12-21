@@ -211,6 +211,11 @@ class JxlEncoderChunkedFrameAdapter {
     jpeg_data_ = std::move(jpeg_data);
   }
 
+  // Records the streaming gate decision for a JPEG frame (see
+  // CanStreamJpegFrame); band-streamed transcoding is used when set.
+  void SetCanStreamJpeg(bool can_stream) { can_stream_jpeg_ = can_stream; }
+  bool CanStreamJpeg() const { return can_stream_jpeg_; }
+
   // NB: after TakeJPEGData it will return false!
   bool IsJPEG() const { return jpeg_data_ != nullptr; }
 
@@ -309,6 +314,7 @@ class JxlEncoderChunkedFrameAdapter {
   JxlChunkedFrameInputSource input_source_ = {};
   bool has_input_source_ = false;
   std::unique_ptr<jpeg::JPEGData> jpeg_data_;
+  bool can_stream_jpeg_ = false;
   struct Channel {
     const uint8_t* buffer_ = nullptr;
     size_t buffer_size_;
@@ -392,10 +398,6 @@ struct JxlEncoderQueuedFrame {
   // Serialized JPEG reconstruction data for this frame (empty unless
   // JxlEncoderStoreJPEGMetadata is set and this is a JPEG frame).
   std::vector<uint8_t> jpeg_metadata;
-  // Streaming gate decision for JPEG frames (see CanStreamJpegFrame).
-  // Recorded at Add time; band-streamed transcoding is not enabled yet,
-  // so this currently has no effect on encoding.
-  bool can_stream_jpeg = false;
 };
 
 struct JxlEncoderQueuedBox {

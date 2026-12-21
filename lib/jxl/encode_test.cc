@@ -2603,6 +2603,7 @@ JXL_TRANSCODE_JPEG_TEST(EncodeTest, JPEGOutputModeByteIdentityTest) {
       jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_420.jpg");
   for (int group_order : {0, 1}) {
     TranscodeOptions options0;
+    options0.buffering = 0;
     options0.group_order = group_order;
     TranscodeOptions options1 = options0;
     options1.output_mode = 1;
@@ -2619,6 +2620,7 @@ JXL_TRANSCODE_JPEG_TEST(EncodeTest, JPEGOutputModeByteIdentityTest) {
   // Without stored JPEG metadata, mode 0 is a naked codestream and mode 2
   // reassembles to exactly those bytes.
   TranscodeOptions options0;
+  options0.buffering = 0;
   options0.store_metadata = false;
   TranscodeOptions options2 = options0;
   options2.output_mode = 2;
@@ -2718,6 +2720,9 @@ JXL_TRANSCODE_JPEG_TEST(EncodeTest, JPEGMultiFrameOutputModeTest) {
                 JxlEncoderFrameSettingsSetOption(
                     frame_settings, JXL_ENC_FRAME_SETTING_OUTPUT_MODE,
                     output_mode));
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderFrameSettingsSetOption(
+                    frame_settings, JXL_ENC_FRAME_SETTING_BUFFERING, 0));
       JxlFrameHeader frame_header;
       JxlEncoderInitFrameHeader(&frame_header);
       frame_header.duration = 100;
@@ -3193,10 +3198,13 @@ JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegStreamingGateTest) {
 // The gate decision is recorded but band streaming is not enabled yet, so
 // buffering must not change output bytes or error timing.
 JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegBufferingFallbackIdentityTest) {
+  // Gate-rejected inputs must produce byte-identical output with and
+  // without buffering: progressive (multi-scan) inputs in every output
+  // mode, and a streamable shape with stored JPEG metadata in output
+  // modes 1/2.
   const char* fixtures[] = {
-      "jxl/flower/flower.png.im_q85_420.jpg",
       "jxl/flower/flower.png.im_q85_420_progr.jpg",
-      "jxl/flower/flower_cropped.jpg",
+      "jxl/jpeg_reconstruction/1x1_exif_xmp.jpg",
   };
   for (const char* fixture : fixtures) {
     const std::vector<uint8_t> orig = jxl::test::ReadTestData(fixture);
@@ -3208,6 +3216,118 @@ JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegBufferingFallbackIdentityTest) {
       options.buffering = 2;
       const std::vector<uint8_t> streamed = TranscodeJPEG(orig, options);
       EXPECT_EQ(buffered, streamed) << fixture << " mode " << output_mode;
+      ExpectJPEGReconstruction(streamed, orig);
+    }
+  }
+  const std::vector<uint8_t> orig =
+      jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_420.jpg");
+  for (int output_mode : {1, 2}) {
+    TranscodeOptions options;
+    options.output_mode = output_mode;
+    options.buffering = 0;
+    const std::vector<uint8_t> buffered = TranscodeJPEG(orig, options);
+    options.buffering = 2;
+    const std::vector<uint8_t> streamed = TranscodeJPEG(orig, options);
+    EXPECT_EQ(buffered, streamed) << "metadata mode " << output_mode;
+    ExpectJPEGReconstruction(streamed, orig);
+  }
+}
+
+// Streamed transcoding of gate-eligible JPEGs: decoded pixels and JPEG
+// reconstruction must match the one-shot transcode in every output mode.
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegStreamingTranscodeTest) {
+  const char* fixtures[] = {
+      "jxl/flower/flower.png.im_q85_420.jpg",       // 2 DC groups
+      "jxl/flower/flower_cropped.jpg",              // 1 DC group
+      "jxl/flower/flower.png.im_q85_420_R13B.jpg",  // restart intervals
+      "jxl/flower/flower.png.im_q85_gray.jpg",      // grayscale
+      "jxl/flower/flower.png.im_q85_444.jpg",       // CfL path
+      "jxl/flower/flower.png.im_q85_422.jpg",
+  };
+  for (const char* fixture : fixtures) {
+    const std::vector<uint8_t> orig = jxl::test::ReadTestData(fixture);
+    TranscodeOptions reference_options;
+    reference_options.buffering = 0;
+    const std::vector<uint8_t> reference =
+        TranscodeJPEG(orig, reference_options);
+    for (int output_mode : {0, 1, 2}) {
+      TranscodeOptions options;
+      options.output_mode = output_mode;
+      options.buffering = 2;
+      // Stored metadata only streams in output mode 0 (gate rule).
+      options.store_metadata = (output_mode == 0);
+      const std::vector<uint8_t> streamed = TranscodeJPEG(orig, options);
+      EXPECT_TRUE(SameDecodedPixels(streamed, reference))
+          << fixture << " mode " << output_mode;
+      if (options.store_metadata) {
+        ExpectJPEGReconstruction(streamed, orig);
+      }
+    }
+  }
+}
+
+// With a single DC group, streamed transcoding runs one full-frame patch
+// with the one-shot globals: the frame header must be identical, and
+// decoded pixels and JPEG reconstruction must match the one-shot
+// transcode exactly (which, reconstruction being an exact function of
+// the decoded coefficients, proves coefficient equality). Section bytes
+// themselves differ legitimately: streaming uses budgeted histogram
+// encoding and local modular trees.
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegStreamingSinglePatchTest) {
+  const std::vector<uint8_t> orig =
+      jxl::test::ReadTestData("jxl/flower/flower_cropped.jpg");
+  auto jxlp_payloads = [](const std::vector<uint8_t>& bytes)
+      -> std::vector<std::vector<uint8_t>> {
+    std::vector<std::vector<uint8_t>> payloads;
+    for (const BoxInfo& box : ParseBoxes(bytes)) {
+      if (box.type != "jxlp") continue;
+      uint32_t counter = LoadBE32(box.data) & 0x7FFFFFFFu;
+      if (counter >= payloads.size()) payloads.resize(counter + 1);
+      payloads[counter].assign(box.data + 4, box.data + box.data_size);
+    }
+    return payloads;
+  };
+  TranscodeOptions options;
+  options.output_mode = 2;
+  options.store_metadata = false;
+  options.buffering = 0;
+  const std::vector<uint8_t> one_shot_bytes = TranscodeJPEG(orig, options);
+  options.buffering = 2;
+  const std::vector<uint8_t> streamed_bytes = TranscodeJPEG(orig, options);
+  const std::vector<std::vector<uint8_t>> one_shot =
+      jxlp_payloads(one_shot_bytes);
+  const std::vector<std::vector<uint8_t>> streamed =
+      jxlp_payloads(streamed_bytes);
+  ASSERT_EQ(streamed.size(), one_shot.size());
+  ASSERT_GE(one_shot.size(), 2u);
+  // Payload 1 is the frame header.
+  EXPECT_EQ(streamed[1], one_shot[1]);
+  EXPECT_TRUE(SameDecodedPixels(streamed_bytes, one_shot_bytes));
+
+  TranscodeOptions recon_options;
+  recon_options.buffering = 2;
+  ExpectJPEGReconstruction(TranscodeJPEG(orig, recon_options), orig);
+}
+
+// Centerfirst group order with streamed transcoding over multiple DC
+// groups.
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegStreamingCenterfirstTest) {
+  const std::vector<uint8_t> orig =
+      jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_420.jpg");
+  TranscodeOptions reference_options;
+  reference_options.buffering = 0;
+  reference_options.group_order = 1;
+  const std::vector<uint8_t> reference = TranscodeJPEG(orig, reference_options);
+  for (int output_mode : {0, 1, 2}) {
+    TranscodeOptions options;
+    options.output_mode = output_mode;
+    options.group_order = 1;
+    options.buffering = 2;
+    options.store_metadata = (output_mode == 0);
+    const std::vector<uint8_t> streamed = TranscodeJPEG(orig, options);
+    EXPECT_TRUE(SameDecodedPixels(streamed, reference))
+        << "mode " << output_mode;
+    if (options.store_metadata) {
       ExpectJPEGReconstruction(streamed, orig);
     }
   }
