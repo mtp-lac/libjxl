@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <ostream>
 #include <set>
@@ -3113,14 +3114,17 @@ JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegPrePassTest) {
 
 bool GateForJPEG(const std::vector<uint8_t>& jpeg, jxl::CompressParams cparams,
                  bool store_metadata, size_t num_extra_channels = 0) {
-  jxl::jpeg::JpegPrePass prepass;
-  EXPECT_TRUE(jxl::jpeg::ScanJpegMarkers(jpeg.data(), jpeg.size(), &prepass));
-  jxl::jpeg::JPEGData jpeg_data;
-  jxl::jpeg::JpegParserState state;
-  EXPECT_TRUE(jxl::jpeg::ReadJpegHeaderPhase(jpeg.data(), jpeg.size(), &state,
-                                             &jpeg_data));
-  return jxl::CanStreamJpegFrame(cparams, jpeg_data.width, jpeg_data.height,
-                                 jpeg_data, prepass, state.is_progressive,
+  // Heap-allocated: these structs are large enough that keeping them (plus
+  // the test body's own copies) on the stack trips -Wframe-larger-than.
+  auto prepass = std::make_unique<jxl::jpeg::JpegPrePass>();
+  EXPECT_TRUE(
+      jxl::jpeg::ScanJpegMarkers(jpeg.data(), jpeg.size(), prepass.get()));
+  auto jpeg_data = std::make_unique<jxl::jpeg::JPEGData>();
+  auto state = std::make_unique<jxl::jpeg::JpegParserState>();
+  EXPECT_TRUE(jxl::jpeg::ReadJpegHeaderPhase(jpeg.data(), jpeg.size(),
+                                             state.get(), jpeg_data.get()));
+  return jxl::CanStreamJpegFrame(cparams, jpeg_data->width, jpeg_data->height,
+                                 *jpeg_data, *prepass, state->is_progressive,
                                  store_metadata, num_extra_channels);
 }
 
@@ -3169,24 +3173,26 @@ JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegStreamingGateTest) {
   EXPECT_FALSE(GateForJPEG(f420, cparams, /*store_metadata=*/true));
 
   // Scan-structure conditions, isolated by mutating the header parse.
-  jxl::jpeg::JpegPrePass prepass;
-  ASSERT_TRUE(jxl::jpeg::ScanJpegMarkers(f420.data(), f420.size(), &prepass));
-  jxl::jpeg::JPEGData jpeg_data;
-  jxl::jpeg::JpegParserState state;
-  ASSERT_TRUE(jxl::jpeg::ReadJpegHeaderPhase(f420.data(), f420.size(), &state,
-                                             &jpeg_data));
+  auto prepass = std::make_unique<jxl::jpeg::JpegPrePass>();
+  ASSERT_TRUE(
+      jxl::jpeg::ScanJpegMarkers(f420.data(), f420.size(), prepass.get()));
+  auto jpeg_data = std::make_unique<jxl::jpeg::JPEGData>();
+  auto state = std::make_unique<jxl::jpeg::JpegParserState>();
+  ASSERT_TRUE(jxl::jpeg::ReadJpegHeaderPhase(f420.data(), f420.size(),
+                                             state.get(), jpeg_data.get()));
   cparams.buffering = 2;
   cparams.output_mode = 0;
   auto gate = [&]() {
-    return jxl::CanStreamJpegFrame(cparams, jpeg_data.width, jpeg_data.height,
-                                   jpeg_data, prepass, state.is_progressive,
+    return jxl::CanStreamJpegFrame(cparams, jpeg_data->width,
+                                   jpeg_data->height, *jpeg_data, *prepass,
+                                   state->is_progressive,
                                    /*store_jpeg_metadata=*/false, 0);
   };
   EXPECT_TRUE(gate());
-  jpeg_data.scan_info[0].num_components = 1;  // non-interleaved
+  jpeg_data->scan_info[0].num_components = 1;  // non-interleaved
   EXPECT_FALSE(gate());
-  jpeg_data.scan_info[0].num_components = jpeg_data.components.size();
-  jpeg_data.scan_info[0].Ss = 1;  // partial scan
+  jpeg_data->scan_info[0].num_components = jpeg_data->components.size();
+  jpeg_data->scan_info[0].Ss = 1;  // partial scan
   EXPECT_FALSE(gate());
 }
 
