@@ -58,6 +58,10 @@ struct PassesEncoderState {
   bool initialize_global_state = true;
   size_t dc_group_index = 0;
 
+  // num_groups of the currently allocated coeffs ACImages, for
+  // allocation reuse across patches (0 = none allocated).
+  size_t jpeg_coeffs_num_groups = 0;
+
   // Per-pass DCT coefficients for the image. One row per group.
   std::vector<std::unique_ptr<ACImage>> coeffs;
 
