@@ -41,6 +41,7 @@
 
 namespace jxl {
 
+
 namespace {
 
 #if (!JXL_IS_DEBUG_BUILD)
@@ -711,6 +712,7 @@ Histogram HistogramFromSymbolInfo(
 
 Status EntropyEncodingData::ChooseUintConfigs(
     JxlMemoryManager* memory_manager, const HistogramParams& params,
+    const std::vector<std::vector<Token>>* tokens,
     const std::vector<TokenValueStats>& value_stats,
     std::vector<Histogram>& clustered_histograms) {
   // Set sane default `log_alpha_size`.
@@ -789,13 +791,25 @@ Status EntropyEncodingData::ChooseUintConfigs(
 
   // TODO(veluca): do not ignore lz77 commands.
 
-  for (size_t ctx = 0; ctx < value_stats.size(); ++ctx) {
-    size_t histo = context_map[ctx];
-    for (const auto& entry : value_stats[ctx].values) {
-      histo_volume[histo] += entry.second;
+  if (tokens != nullptr) {
+    for (const auto& stream : *tokens) {
+      for (const auto& token : stream) {
+        size_t histo = context_map[token.context];
+        histo_volume[histo + (token.is_lz77_length ? num_histo : 0)]++;
+      }
     }
-    for (const auto& entry : value_stats[ctx].lz77_values) {
-      histo_volume[histo + num_histo] += entry.second;
+  } else {
+    for (size_t ctx = 0; ctx < value_stats.size(); ++ctx) {
+      size_t histo = context_map[ctx];
+      for (uint32_t count : value_stats[ctx].small_counts) {
+        histo_volume[histo] += count;
+      }
+      for (const auto& entry : value_stats[ctx].values) {
+        histo_volume[histo] += entry.second;
+      }
+      for (const auto& entry : value_stats[ctx].lz77_values) {
+        histo_volume[histo + num_histo] += entry.second;
+      }
     }
   }
   size_t max_histo_volume = 0;
@@ -808,16 +822,33 @@ Status EntropyEncodingData::ChooseUintConfigs(
   std::vector<uint32_t> transposed(histo_offset[num_histo * 2] + max_vec_size);
   {
     std::vector<size_t> next_offset = histo_offset;  // copy
-    for (size_t ctx = 0; ctx < value_stats.size(); ++ctx) {
-      size_t histo = context_map[ctx];
-      for (const auto& entry : value_stats[ctx].values) {
-        for (uint32_t i = 0; i < entry.second; ++i) {
-          transposed[next_offset[histo]++] = entry.first;
+    if (tokens != nullptr) {
+      for (const auto& stream : *tokens) {
+        for (const auto& token : stream) {
+          size_t histo = context_map[token.context] +
+                         (token.is_lz77_length ? num_histo : 0);
+          transposed[next_offset[histo]++] = token.value;
         }
       }
-      for (const auto& entry : value_stats[ctx].lz77_values) {
-        for (uint32_t i = 0; i < entry.second; ++i) {
-          transposed[next_offset[histo + num_histo]++] = entry.first;
+    } else {
+      for (size_t ctx = 0; ctx < value_stats.size(); ++ctx) {
+        size_t histo = context_map[ctx];
+        const auto& stats = value_stats[ctx];
+        for (size_t value = 0; value < stats.small_counts.size(); ++value) {
+          for (uint32_t i = 0; i < stats.small_counts[value]; ++i) {
+            transposed[next_offset[histo]++] =
+                static_cast<uint32_t>(value);
+          }
+        }
+        for (const auto& entry : stats.values) {
+          for (uint32_t i = 0; i < entry.second; ++i) {
+            transposed[next_offset[histo]++] = entry.first;
+          }
+        }
+        for (const auto& entry : stats.lz77_values) {
+          for (uint32_t i = 0; i < entry.second; ++i) {
+            transposed[next_offset[histo + num_histo]++] = entry.first;
+          }
         }
       }
     }
@@ -922,6 +953,7 @@ Status EntropyEncodingData::ChooseUintConfigs(
 // Returns cost (in bits).
 StatusOr<size_t> EntropyEncodingData::BuildAndStoreEntropyCodes(
     JxlMemoryManager* memory_manager, const HistogramParams& params,
+    const std::vector<std::vector<Token>>* tokens,
     const std::vector<TokenValueStats>& value_stats,
     const std::vector<Histogram>& builder, BitWriter* writer, LayerType layer,
     AuxOut* aux_out) {
@@ -972,7 +1004,8 @@ StatusOr<size_t> EntropyEncodingData::BuildAndStoreEntropyCodes(
     }
   }
 
-  JXL_RETURN_IF_ERROR(ChooseUintConfigs(memory_manager, params, value_stats,
+  JXL_RETURN_IF_ERROR(ChooseUintConfigs(memory_manager, params, tokens,
+                                        value_stats,
                                         clustered_histograms));
 
   SizeWriter size_writer;  // Used if writer == nullptr to estimate costs.
@@ -1095,6 +1128,7 @@ namespace {
 StatusOr<size_t> BuildEntropyCodesFromBuilder(
     JxlMemoryManager* memory_manager, const HistogramParams& params,
     std::vector<Histogram> builder,
+    const std::vector<std::vector<Token>>* tokens,
     const std::vector<TokenValueStats>& value_stats, size_t total_tokens,
     EntropyEncodingData* codes, BitWriter* writer, LayerType layer,
     AuxOut* aux_out) {
@@ -1153,7 +1187,7 @@ StatusOr<size_t> BuildEntropyCodesFromBuilder(
         }));
   }
 
-  return codes->BuildAndStoreEntropyCodes(memory_manager, params,
+  return codes->BuildAndStoreEntropyCodes(memory_manager, params, tokens,
                                           value_stats, builder, writer,
                                           layer, aux_out);
 }
@@ -1181,7 +1215,7 @@ Status AccumulateTokenHistograms(const HistogramParams& params,
     uint_config.Encode(token.value, &tok, &nbits, &bits);
     (*builder)[token.context].Add(tok);
     if (value_stats != nullptr) {
-      (*value_stats)[token.context].values[token.value]++;
+      (*value_stats)[token.context].AddValue(token.value);
     }
   }
   return true;
@@ -1213,8 +1247,8 @@ StatusOr<size_t> BuildAndEncodeHistogramsFromBuilder(
     JXL_ASSIGN_OR_RETURN(
         size_t entropy_bits,
         BuildEntropyCodesFromBuilder(memory_manager, params, builder,
-                                     value_stats, total_tokens, codes, writer,
-                                     layer, aux_out));
+                                     nullptr, value_stats, total_tokens,
+                                     codes, writer, layer, aux_out));
     cost += entropy_bits;
     return true;
   };
@@ -1312,21 +1346,12 @@ StatusOr<size_t> BuildAndEncodeHistograms(
       }
     }
 
-    std::vector<TokenValueStats> value_stats(num_contexts);
-    for (const auto& stream : tokens) {
-      for (const auto& token : stream) {
-        if (token.is_lz77_length) {
-          value_stats[token.context].lz77_values[token.value]++;
-        } else {
-          value_stats[token.context].values[token.value]++;
-        }
-      }
-    }
+    const std::vector<TokenValueStats> no_value_stats;
     JXL_ASSIGN_OR_RETURN(
         size_t entropy_bits,
         BuildEntropyCodesFromBuilder(memory_manager, params, builder,
-                                     value_stats, total_tokens, codes,
-                                     writer, layer, aux_out));
+                                     &tokens, no_value_stats, total_tokens,
+                                     codes, writer, layer, aux_out));
     cost += entropy_bits;
     return true;
   };

@@ -99,8 +99,25 @@ struct SizeWriter {
 // LZ77-length tokens. Sufficient to choose hybrid uint configs
 // without retaining the tokens themselves.
 struct TokenValueStats {
+  // Counts by token value. Values below kSmallValueLimit are counted
+  // in small_counts (indexed by value; sized to the largest value
+  // seen), larger values in the map. Token values are concentrated
+  // at small magnitudes, so the array avoids a hash lookup per token.
+  static constexpr uint32_t kSmallValueLimit = 4096;
+  std::vector<uint32_t> small_counts;
   std::unordered_map<uint32_t, uint32_t> values;
   std::unordered_map<uint32_t, uint32_t> lz77_values;
+
+  void AddValue(uint32_t value) {
+    if (value < kSmallValueLimit) {
+      if (small_counts.size() <= value) {
+        small_counts.resize(value + 1);
+      }
+      ++small_counts[value];
+    } else {
+      ++values[value];
+    }
+  }
 };
 
 struct EntropyEncodingData {
@@ -112,8 +129,13 @@ struct EntropyEncodingData {
   std::vector<BitWriter> encoded_histograms;
   std::vector<uint8_t> context_map;
 
+  // Exactly one of `tokens` / `value_stats` provides the token value
+  // multisets for uint-config selection: retained tokens (transposed
+  // directly) or accumulated statistics (expanded). The token form
+  // avoids building hash-map statistics on the one-shot path.
   StatusOr<size_t> BuildAndStoreEntropyCodes(
       JxlMemoryManager* memory_manager, const HistogramParams& params,
+      const std::vector<std::vector<Token>>* tokens,
       const std::vector<TokenValueStats>& value_stats,
       const std::vector<Histogram>& builder, BitWriter* writer, LayerType layer,
       AuxOut* aux_out);
@@ -126,6 +148,7 @@ struct EntropyEncodingData {
  private:
   Status ChooseUintConfigs(JxlMemoryManager* memory_manager,
                            const HistogramParams& params,
+                           const std::vector<std::vector<Token>>* tokens,
                            const std::vector<TokenValueStats>& value_stats,
                            std::vector<Histogram>& clustered_histograms);
 };

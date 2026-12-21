@@ -2296,12 +2296,19 @@ Status ComputeEncodingData(
         for (auto& t : per_thread) {
           for (size_t ctx = 0; ctx < num_contexts; ++ctx) {
             (*enc_state.jpeg_hist_builder)[ctx].AddHistogram(t.builder[ctx]);
-            for (const auto& [value, count] : t.value_stats[ctx].values) {
-              (*enc_state.jpeg_value_stats)[ctx].values[value] += count;
+            TokenValueStats& merged = (*enc_state.jpeg_value_stats)[ctx];
+            const TokenValueStats& src = t.value_stats[ctx];
+            if (merged.small_counts.size() < src.small_counts.size()) {
+              merged.small_counts.resize(src.small_counts.size());
             }
-            for (const auto& [value, count] :
-                 t.value_stats[ctx].lz77_values) {
-              (*enc_state.jpeg_value_stats)[ctx].lz77_values[value] += count;
+            for (size_t v = 0; v < src.small_counts.size(); ++v) {
+              merged.small_counts[v] += src.small_counts[v];
+            }
+            for (const auto& [value, count] : src.values) {
+              merged.values[value] += count;
+            }
+            for (const auto& [value, count] : src.lz77_values) {
+              merged.lz77_values[value] += count;
             }
           }
           *enc_state.jpeg_total_tokens += t.total;
