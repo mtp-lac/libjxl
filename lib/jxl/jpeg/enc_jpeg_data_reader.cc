@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "lib/jxl/base/common.h"
@@ -377,101 +378,6 @@ Status ProcessCOM(const uint8_t* data, const size_t len, size_t* pos,
   return true;
 }
 
-// Helper structure to read bits from the entropy coded data segment.
-struct BitReaderState {
-  BitReaderState(const uint8_t* data, const size_t len, size_t pos)
-      : data_(data), len_(len) {
-    Reset(pos);
-  }
-
-  void Reset(size_t pos) {
-    pos_ = pos;
-    val_ = 0;
-    bits_left_ = 0;
-    next_marker_pos_ = len_ - 2;
-    FillBitWindow();
-  }
-
-  // Returns the next byte and skips the 0xff/0x00 escape sequences.
-  uint8_t GetNextByte() {
-    if (pos_ >= next_marker_pos_) {
-      ++pos_;
-      return 0;
-    }
-    uint8_t c = data_[pos_++];
-    if (c == 0xff) {
-      uint8_t escape = data_[pos_];
-      if (escape == 0) {
-        ++pos_;
-      } else {
-        // 0xff was followed by a non-zero byte, which means that we found the
-        // start of the next marker segment.
-        next_marker_pos_ = pos_ - 1;
-      }
-    }
-    return c;
-  }
-
-  void FillBitWindow() {
-    if (bits_left_ <= 16) {
-      while (bits_left_ <= 56) {
-        val_ <<= 8;
-        val_ |= static_cast<uint64_t>(GetNextByte());
-        bits_left_ += 8;
-      }
-    }
-  }
-
-  int ReadBits(int nbits) {
-    FillBitWindow();
-    uint64_t val = (val_ >> (bits_left_ - nbits)) & ((1ULL << nbits) - 1);
-    bits_left_ -= nbits;
-    return val;
-  }
-
-  // Sets *pos to the next stream position where parsing should continue.
-  // Enqueue the padding bits seen (0 or 1).
-  // Returns false if there is inconsistent or invalid padding or the stream
-  // ended too early.
-  bool FinishStream(JPEGData* jpg, size_t* pos) {
-    int npadbits = bits_left_ & 7;
-    if (npadbits > 0) {
-      uint64_t padmask = (1ULL << npadbits) - 1;
-      uint64_t padbits = (val_ >> (bits_left_ - npadbits)) & padmask;
-      if (padbits != padmask) {
-        jpg->has_zero_padding_bit = true;
-      }
-      for (int i = npadbits - 1; i >= 0; --i) {
-        jpg->padding_bits.push_back((padbits >> i) & 1);
-      }
-    }
-    // Give back some bytes that we did not use.
-    int unused_bytes_left = bits_left_ >> 3;
-    while (unused_bytes_left-- > 0) {
-      --pos_;
-      // If we give back a 0 byte, we need to check if it was a 0xff/0x00 escape
-      // sequence, and if yes, we need to give back one more byte.
-      if (pos_ < next_marker_pos_ && data_[pos_] == 0 &&
-          data_[pos_ - 1] == 0xff) {
-        --pos_;
-      }
-    }
-    if (pos_ > next_marker_pos_) {
-      // Data ran out before the scan was complete.
-      return JXL_FAILURE("Unexpected end of scan.");
-    }
-    *pos = pos_;
-    return true;
-  }
-
-  const uint8_t* data_;
-  const size_t len_;
-  size_t pos_;
-  uint64_t val_;
-  int bits_left_;
-  size_t next_marker_pos_;
-};
-
 // Returns the next Huffman-coded symbol.
 int ReadSymbol(const HuffmanTableEntry* table, BitReaderState* br) {
   int nbits;
@@ -742,16 +648,22 @@ bool ProcessRestart(const uint8_t* data, const size_t len,
   return true;
 }
 
-// Decodes the entropy data of the most recently parsed scan
-// (jpg->scan_info.back(), filled by ProcessSOS) starting at *pos, and
-// leaves *pos at the next marker.
-Status DecodeScanBody(const uint8_t* data, const size_t len,
-                      const std::vector<HuffmanTableEntry>& dc_huff_lut,
-                      const std::vector<HuffmanTableEntry>& ac_huff_lut,
-                      uint16_t scan_progression[kMaxComponents][kDCTBlockSize],
-                      bool is_progressive, size_t* pos, JPEGData* jpg) {
-  JPEGScanInfo* scan_info = &jpg->scan_info.back();
-  bool is_interleaved = (scan_info->num_components > 1);
+}  // namespace
+
+Status JpegScanDecoder::Init(
+    const uint8_t* data, size_t len, size_t pos,
+    const std::vector<HuffmanTableEntry>& dc_huff_lut,
+    const std::vector<HuffmanTableEntry>& ac_huff_lut,
+    uint16_t scan_progression[kMaxComponents][kDCTBlockSize],
+    bool is_progressive, JPEGData* jpg) {
+  data_ = data;
+  len_ = len;
+  jpg_ = jpg;
+  scan_info_idx_ = jpg->scan_info.size() - 1;
+  dc_huff_lut_ = &dc_huff_lut;
+  ac_huff_lut_ = &ac_huff_lut;
+  JPEGScanInfo* scan_info = &jpg->scan_info[scan_info_idx_];
+  is_interleaved_ = (scan_info->num_components > 1);
   int max_h_samp_factor = 1;
   int max_v_samp_factor = 1;
   for (const auto& component : jpg->components) {
@@ -759,28 +671,24 @@ Status DecodeScanBody(const uint8_t* data, const size_t len,
     max_v_samp_factor = std::max(max_v_samp_factor, component.v_samp_factor);
   }
 
-  int MCU_rows = DivCeil(jpg->height, max_v_samp_factor * 8);
-  int MCUs_per_row = DivCeil(jpg->width, max_h_samp_factor * 8);
-  if (!is_interleaved) {
+  mcu_rows_ = DivCeil(jpg->height, max_v_samp_factor * 8);
+  mcus_per_row_ = DivCeil(jpg->width, max_h_samp_factor * 8);
+  if (!is_interleaved_) {
     const JPEGComponent& c = jpg->components[scan_info->components[0].comp_idx];
-    MCUs_per_row = DivCeil(jpg->width * c.h_samp_factor, 8 * max_h_samp_factor);
-    MCU_rows = DivCeil(jpg->height * c.v_samp_factor, 8 * max_v_samp_factor);
+    mcus_per_row_ = DivCeil(jpg->width * c.h_samp_factor, 8 * max_h_samp_factor);
+    mcu_rows_ = DivCeil(jpg->height * c.v_samp_factor, 8 * max_v_samp_factor);
   }
-  coeff_t last_dc_coeff[kMaxComponents] = {0};
-  BitReaderState br(data, len, *pos);
-  int restarts_to_go = jpg->restart_interval;
-  int next_restart_marker = 0;
-  int eobrun = -1;
-  int block_scan_index = 0;
-  const int Al = is_progressive ? scan_info->Al : 0;
-  const int Ah = is_progressive ? scan_info->Ah : 0;
-  const int Ss = is_progressive ? scan_info->Ss : 0;
-  const int Se = is_progressive ? scan_info->Se : 63;
-  const uint16_t scan_bitmask = Ah == 0 ? (0xffff << Al) : (1u << Al);
-  const uint16_t refinement_bitmask = (1 << Al) - 1;
+  br_ = jxl::make_unique<BitReaderState>(data, len, pos);
+  restarts_to_go_ = jpg->restart_interval;
+  Al_ = is_progressive ? scan_info->Al : 0;
+  Ah_ = is_progressive ? scan_info->Ah : 0;
+  Ss_ = is_progressive ? scan_info->Ss : 0;
+  Se_ = is_progressive ? scan_info->Se : 63;
+  const uint16_t scan_bitmask = Ah_ == 0 ? (0xffff << Al_) : (1u << Al_);
+  const uint16_t refinement_bitmask = (1 << Al_) - 1;
   for (size_t i = 0; i < scan_info->num_components; ++i) {
     int comp_idx = scan_info->components[i].comp_idx;
-    for (int k = Ss; k <= Se; ++k) {
+    for (int k = Ss_; k <= Se_; ++k) {
       if (scan_progression[comp_idx][k] & scan_bitmask) {
         return JXL_FAILURE(
             "Overlapping scans: component=%d k=%d prev_mask: %u cur_mask %u",
@@ -795,10 +703,124 @@ Status DecodeScanBody(const uint8_t* data, const size_t len,
       scan_progression[comp_idx][k] |= scan_bitmask;
     }
   }
-  if (Al > 10) {
-    return JXL_FAILURE("Scan parameter Al=%d is not supported.", Al);
+  if (Al_ > 10) {
+    return JXL_FAILURE("Scan parameter Al=%d is not supported.", Al_);
   }
+  return true;
+}
 
+Status JpegScanDecoder::DecodeMcuRows(int num_rows, JpegBlockSink* sink) {
+  JPEGScanInfo* scan_info = &jpg_->scan_info[scan_info_idx_];
+  int rows_to_go = num_rows;
+  while (rows_to_go > 0 && mcu_y_ < mcu_rows_) {
+    for (int mcu_x = 0; mcu_x < mcus_per_row_; ++mcu_x) {
+      // Handle the restart intervals.
+      if (jpg_->restart_interval > 0) {
+        if (restarts_to_go_ == 0) {
+          if (ProcessRestart(data_, len_, &next_restart_marker_, br_.get(),
+                             jpg_)) {
+            restarts_to_go_ = jpg_->restart_interval;
+            memset(static_cast<void*>(last_dc_coeff_), 0,
+                   sizeof(last_dc_coeff_));
+            if (eobrun_ > 0) {
+              return JXL_FAILURE("End-of-block run too long.");
+            }
+            eobrun_ = -1;  // fresh start
+          } else {
+            return JXL_FAILURE("Could not process restart.");
+          }
+        }
+        --restarts_to_go_;
+      }
+      // Decode one MCU.
+      for (size_t i = 0; i < scan_info->num_components; ++i) {
+        JPEGComponentScanInfo* si = &scan_info->components[i];
+        JPEGComponent* c = &jpg_->components[si->comp_idx];
+        const HuffmanTableEntry* dc_lut =
+            &(*dc_huff_lut_)[si->dc_tbl_idx * kJpegHuffmanLutSize];
+        const HuffmanTableEntry* ac_lut =
+            &(*ac_huff_lut_)[si->ac_tbl_idx * kJpegHuffmanLutSize];
+        int nblocks_y = is_interleaved_ ? c->v_samp_factor : 1;
+        int nblocks_x = is_interleaved_ ? c->h_samp_factor : 1;
+        for (int iy = 0; iy < nblocks_y; ++iy) {
+          for (int ix = 0; ix < nblocks_x; ++ix) {
+            int block_y = mcu_y_ * nblocks_y + iy;
+            int block_x = mcu_x * nblocks_x + ix;
+            bool reset_state = false;
+            int num_zero_runs = 0;
+            coeff_t* coeffs =
+                sink->GetBlock(si->comp_idx, block_x, block_y);
+            if (Ah_ == 0) {
+              JXL_RETURN_IF_ERROR(DecodeDCTBlock(
+                  dc_lut, ac_lut, Ss_, Se_, Al_, &eobrun_, &reset_state,
+                  &num_zero_runs, br_.get(), jpg_,
+                  &last_dc_coeff_[si->comp_idx], coeffs));
+            } else {
+              JXL_RETURN_IF_ERROR(RefineDCTBlock(ac_lut, Ss_, Se_, Al_,
+                                                 &eobrun_, &reset_state,
+                                                 br_.get(), jpg_, coeffs));
+            }
+            if (reset_state) {
+              scan_info->reset_points.emplace_back(block_scan_index_);
+            }
+            if (num_zero_runs > 0) {
+              JPEGScanInfo::ExtraZeroRunInfo info;
+              info.block_idx = block_scan_index_;
+              info.num_extra_zero_runs = num_zero_runs;
+              scan_info->extra_zero_runs.push_back(info);
+            }
+            ++block_scan_index_;
+          }
+        }
+      }
+    }
+    ++mcu_y_;
+    --rows_to_go;
+  }
+  return true;
+}
+
+Status JpegScanDecoder::Finish(size_t* pos) {
+  if (eobrun_ > 0) {
+    return JXL_FAILURE("End-of-block run too long.");
+  }
+  if (!br_->FinishStream(jpg_, pos)) {
+    return JXL_FAILURE("Invalid scan.");
+  }
+  if (*pos > len_) {
+    return JXL_FAILURE("Unexpected end of file during scan. pos=%" PRIuS
+                       " len=%" PRIuS,
+                       *pos, len_);
+  }
+  return true;
+}
+
+namespace {
+
+// Sink writing decoded blocks into the full-frame coefficient arrays of
+// *jpg, which must already be sized (and zero-initialized for first scans).
+struct FullFrameBlockSink : public JpegBlockSink {
+  explicit FullFrameBlockSink(JPEGData* jpg) : jpg(jpg) {}
+  coeff_t* GetBlock(int comp_idx, int block_x, int block_y) override {
+    JPEGComponent& c = jpg->components[comp_idx];
+    size_t block_idx = static_cast<size_t>(block_y) * c.width_in_blocks +
+                       static_cast<size_t>(block_x);
+    return &c.coeffs[block_idx * kDCTBlockSize];
+  }
+  JPEGData* jpg;
+};
+
+// Decodes the entropy data of the most recently parsed scan
+// (jpg->scan_info.back(), filled by ProcessSOS) starting at *pos, and
+// leaves *pos at the next marker.
+Status DecodeScanBody(const uint8_t* data, const size_t len,
+                      const std::vector<HuffmanTableEntry>& dc_huff_lut,
+                      const std::vector<HuffmanTableEntry>& ac_huff_lut,
+                      uint16_t scan_progression[kMaxComponents][kDCTBlockSize],
+                      bool is_progressive, size_t* pos, JPEGData* jpg) {
+  JpegScanDecoder decoder;
+  JXL_RETURN_IF_ERROR(decoder.Init(data, len, *pos, dc_huff_lut, ac_huff_lut,
+                                   scan_progression, is_progressive, jpg));
   for (auto& c : jpg->components) {
     if (c.coeffs.empty()) {
       size_t num_blocks;
@@ -810,81 +832,10 @@ Status DecodeScanBody(const uint8_t* data, const size_t len,
       c.coeffs.resize(num_coeffs);
     }
   }
-
-  for (int mcu_y = 0; mcu_y < MCU_rows; ++mcu_y) {
-    for (int mcu_x = 0; mcu_x < MCUs_per_row; ++mcu_x) {
-      // Handle the restart intervals.
-      if (jpg->restart_interval > 0) {
-        if (restarts_to_go == 0) {
-          if (ProcessRestart(data, len, &next_restart_marker, &br, jpg)) {
-            restarts_to_go = jpg->restart_interval;
-            memset(static_cast<void*>(last_dc_coeff), 0, sizeof(last_dc_coeff));
-            if (eobrun > 0) {
-              return JXL_FAILURE("End-of-block run too long.");
-            }
-            eobrun = -1;  // fresh start
-          } else {
-            return JXL_FAILURE("Could not process restart.");
-          }
-        }
-        --restarts_to_go;
-      }
-      // Decode one MCU.
-      for (size_t i = 0; i < scan_info->num_components; ++i) {
-        JPEGComponentScanInfo* si = &scan_info->components[i];
-        JPEGComponent* c = &jpg->components[si->comp_idx];
-        const HuffmanTableEntry* dc_lut =
-            &dc_huff_lut[si->dc_tbl_idx * kJpegHuffmanLutSize];
-        const HuffmanTableEntry* ac_lut =
-            &ac_huff_lut[si->ac_tbl_idx * kJpegHuffmanLutSize];
-        int nblocks_y = is_interleaved ? c->v_samp_factor : 1;
-        int nblocks_x = is_interleaved ? c->h_samp_factor : 1;
-        for (int iy = 0; iy < nblocks_y; ++iy) {
-          for (int ix = 0; ix < nblocks_x; ++ix) {
-            int block_y = mcu_y * nblocks_y + iy;
-            int block_x = mcu_x * nblocks_x + ix;
-            size_t block_idx =
-                static_cast<size_t>(block_y) * c->width_in_blocks +
-                static_cast<size_t>(block_x);
-            bool reset_state = false;
-            int num_zero_runs = 0;
-            coeff_t* coeffs = &c->coeffs[block_idx * kDCTBlockSize];
-            if (Ah == 0) {
-              JXL_RETURN_IF_ERROR(
-                  DecodeDCTBlock(dc_lut, ac_lut, Ss, Se, Al, &eobrun,
-                                 &reset_state, &num_zero_runs, &br, jpg,
-                                 &last_dc_coeff[si->comp_idx], coeffs));
-            } else {
-              JXL_RETURN_IF_ERROR(RefineDCTBlock(
-                  ac_lut, Ss, Se, Al, &eobrun, &reset_state, &br, jpg, coeffs));
-            }
-            if (reset_state) {
-              scan_info->reset_points.emplace_back(block_scan_index);
-            }
-            if (num_zero_runs > 0) {
-              JPEGScanInfo::ExtraZeroRunInfo info;
-              info.block_idx = block_scan_index;
-              info.num_extra_zero_runs = num_zero_runs;
-              scan_info->extra_zero_runs.push_back(info);
-            }
-            ++block_scan_index;
-          }
-        }
-      }
-    }
-  }
-  if (eobrun > 0) {
-    return JXL_FAILURE("End-of-block run too long.");
-  }
-  if (!br.FinishStream(jpg, pos)) {
-    return JXL_FAILURE("Invalid scan.");
-  }
-  if (*pos > len) {
-    return JXL_FAILURE("Unexpected end of file during scan. pos=%" PRIuS
-                       " len=%" PRIuS,
-                       *pos, len);
-  }
-  return true;
+  FullFrameBlockSink sink(jpg);
+  JXL_RETURN_IF_ERROR(
+      decoder.DecodeMcuRows(std::numeric_limits<int>::max(), &sink));
+  return decoder.Finish(pos);
 }
 
 Status ProcessScan(const uint8_t* data, const size_t len,

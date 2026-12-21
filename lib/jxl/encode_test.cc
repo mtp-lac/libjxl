@@ -3002,6 +3002,85 @@ JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegTwoPhaseParseEquivalenceTest) {
   }
 }
 
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegScanDecoderResumableTest) {
+  // Decoding a scan one MCU row at a time (pausing mid-restart-interval
+// where applicable) must produce the same coefficients and scan
+// bookkeeping as the one-shot parse.
+  struct TestBlockSink : public jxl::jpeg::JpegBlockSink {
+    explicit TestBlockSink(jxl::jpeg::JPEGData* jpg) : jpg(jpg) {}
+    jxl::jpeg::coeff_t* GetBlock(int comp_idx, int block_x,
+                                 int block_y) override {
+      auto& c = jpg->components[comp_idx];
+      size_t block_idx = static_cast<size_t>(block_y) * c.width_in_blocks +
+                         static_cast<size_t>(block_x);
+      return &c.coeffs[block_idx * jxl::kDCTBlockSize];
+    }
+    jxl::jpeg::JPEGData* jpg;
+  };
+
+  const char* fixtures[] = {
+      "jxl/flower/flower.png.im_q85_420.jpg",
+      "jxl/flower/flower.png.im_q85_420_R13B.jpg",
+      "jxl/flower/flower.png.im_q85_gray.jpg",
+      "jxl/jpeg_reconstruction/bicycles_restarts.jpg",
+  };
+  for (const char* fixture : fixtures) {
+    std::vector<uint8_t> data = jxl::test::ReadTestData(fixture);
+    jxl::jpeg::JPEGData ref;
+    ASSERT_TRUE(jxl::jpeg::ReadJpeg(data.data(), data.size(),
+                                    jxl::jpeg::JpegReadMode::kReadAll, &ref))
+        << fixture;
+    ASSERT_EQ(ref.scan_info.size(), 1u) << fixture;
+
+    for (int rows_per_call : {1, 3}) {
+      jxl::jpeg::JPEGData jpg;
+      jxl::jpeg::JpegParserState state;
+      ASSERT_TRUE(jxl::jpeg::ReadJpegHeaderPhase(data.data(), data.size(),
+                                                 &state, &jpg))
+          << fixture;
+      for (auto& c : jpg.components) {
+        c.coeffs.resize(static_cast<size_t>(c.width_in_blocks) *
+                        c.height_in_blocks * jxl::kDCTBlockSize);
+      }
+      jxl::jpeg::JpegScanDecoder decoder;
+      ASSERT_TRUE(decoder.Init(data.data(), data.size(), state.pos,
+                               state.dc_huff_lut, state.ac_huff_lut,
+                               state.scan_progression, state.is_progressive,
+                               &jpg))
+          << fixture;
+      EXPECT_GT(decoder.mcu_rows_total(), 1) << fixture;
+      TestBlockSink sink(&jpg);
+      while (!decoder.scan_complete()) {
+        ASSERT_TRUE(decoder.DecodeMcuRows(rows_per_call, &sink)) << fixture;
+      }
+      size_t pos = 0;
+      ASSERT_TRUE(decoder.Finish(&pos)) << fixture;
+      EXPECT_LE(pos, data.size()) << fixture;
+
+      ASSERT_EQ(jpg.components.size(), ref.components.size()) << fixture;
+      for (size_t i = 0; i < jpg.components.size(); ++i) {
+        EXPECT_EQ(jpg.components[i].coeffs, ref.components[i].coeffs)
+            << fixture << " component " << i;
+      }
+      EXPECT_EQ(jpg.scan_info[0].reset_points, ref.scan_info[0].reset_points)
+          << fixture;
+      ASSERT_EQ(jpg.scan_info[0].extra_zero_runs.size(),
+                ref.scan_info[0].extra_zero_runs.size())
+          << fixture;
+      for (size_t i = 0; i < jpg.scan_info[0].extra_zero_runs.size(); ++i) {
+        EXPECT_EQ(jpg.scan_info[0].extra_zero_runs[i].block_idx,
+                  ref.scan_info[0].extra_zero_runs[i].block_idx)
+            << fixture;
+        EXPECT_EQ(jpg.scan_info[0].extra_zero_runs[i].num_extra_zero_runs,
+                  ref.scan_info[0].extra_zero_runs[i].num_extra_zero_runs)
+            << fixture;
+      }
+      EXPECT_EQ(jpg.padding_bits, ref.padding_bits) << fixture;
+      EXPECT_EQ(jpg.has_zero_padding_bit, ref.has_zero_padding_bit) << fixture;
+    }
+  }
+}
+
 JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegPrePassTest) {
   const std::vector<uint8_t> seq =
       jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_420.jpg");
