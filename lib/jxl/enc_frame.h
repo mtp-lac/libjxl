@@ -24,6 +24,8 @@
 #include "lib/jxl/frame_header.h"
 #include "lib/jxl/image_bundle.h"
 #include "lib/jxl/image_metadata.h"
+#include "lib/jxl/jpeg/enc_jpeg_data_reader.h"
+#include "lib/jxl/jpeg/jpeg_data.h"
 
 namespace jxl {
 
@@ -106,6 +108,19 @@ Status EncodeFrame(JxlMemoryManager* memory_manager,
                    const FrameInfo& frame_info, const CodecMetadata* metadata,
                    ImageBundle& ib, const JxlCmsInterface& cms,
                    ThreadPool* pool, BitWriter* writer, AuxOut* aux_out);
+
+// Decides whether a JPEG frame may use band-streamed transcoding. The
+// decision is exact and made before any entropy decoding: buffering must
+// allow streaming, the stream must be a single interleaved sequential
+// scan with 1 or 3 components and valid chroma subsampling, and the
+// quant-table ratios must be representable. jpeg_data is the header-phase
+// parse result (see ReadJpegHeaderPhase); prepass is the structural
+// marker walk. store_jpeg_metadata with a resolved output mode above 0
+// is rejected (reconstruction data cannot be serialized before EOI).
+bool CanStreamJpegFrame(const CompressParams& cparams, size_t xsize,
+                        size_t ysize, const jpeg::JPEGData& jpeg_data,
+                        const jpeg::JpegPrePass& prepass, bool is_progressive,
+                        bool store_jpeg_metadata, size_t num_extra_channels);
 
 }  // namespace jxl
 

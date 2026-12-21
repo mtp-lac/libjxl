@@ -389,6 +389,13 @@ struct JxlEncoderQueuedFrame {
   JxlEncoderFrameSettingsValues option_values;
   JxlEncoderChunkedFrameAdapter frame_data;
   std::vector<uint8_t> ec_initialized;
+  // Serialized JPEG reconstruction data for this frame (empty unless
+  // JxlEncoderStoreJPEGMetadata is set and this is a JPEG frame).
+  std::vector<uint8_t> jpeg_metadata;
+  // Streaming gate decision for JPEG frames (see CanStreamJpegFrame).
+  // Recorded at Add time; band-streamed transcoding is not enabled yet,
+  // so this currently has no effect on encoding.
+  bool can_stream_jpeg = false;
 };
 
 struct JxlEncoderQueuedBox {
@@ -660,7 +667,6 @@ struct JxlEncoder {
   bool store_jpeg_metadata;
   int32_t codestream_level;
   jxl::CodecMetadata metadata;
-  std::vector<uint8_t> jpeg_metadata;
 
   jxl::CompressParams last_used_cparams;
   JxlBasicInfo basic_info;

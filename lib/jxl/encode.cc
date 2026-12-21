@@ -1087,9 +1087,13 @@ jxl::Status JxlEncoder::ProcessOneEnqueuedInput() {
         header_bytes.clear();
       }
 
-      if (store_jpeg_metadata && !jpeg_metadata.empty()) {
-        JXL_RETURN_IF_ERROR(
-            AppendBoxWithContents(jxl::MakeBoxType("jbrd"), jpeg_metadata));
+      // The jbrd box refers to the first frame (JPEG reconstruction is
+      // only supported for it), so write that frame's metadata here,
+      // with the initial headers, even if this input is a box.
+      if (store_jpeg_metadata && first_frame &&
+          !first_frame->jpeg_metadata.empty()) {
+        JXL_RETURN_IF_ERROR(AppendBoxWithContents(
+            jxl::MakeBoxType("jbrd"), first_frame->jpeg_metadata));
       }
     }
     wrote_bytes = true;
@@ -2415,17 +2419,28 @@ JxlEncoderStatus GetCurrentDimensions(
 JxlEncoderStatus JxlEncoderAddJPEGFrame(
     const JxlEncoderFrameSettings* frame_settings, const uint8_t* buffer,
     size_t size) {
-  JxlMemoryManager* memory_manager = &frame_settings->enc->memory_manager;
   if (frame_settings->enc->frames_closed) {
     return JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_API_USAGE,
                          "Frame input is already closed");
   }
 
   std::unique_ptr<jxl::jpeg::JPEGData> jpeg_data;
+  bool can_stream_jpeg = false;
   auto decode_jpg = [&]() -> jxl::Status {
-    JXL_ASSIGN_OR_RETURN(
-        jpeg_data,
-        jxl::jpeg::ParseJPG(memory_manager, jxl::Bytes(buffer, size)));
+    jpeg_data = jxl::make_unique<jxl::jpeg::JPEGData>();
+    jxl::jpeg::JpegPrePass prepass;
+    JXL_RETURN_IF_ERROR(
+        jxl::jpeg::ScanJpegMarkers(buffer, size, &prepass));
+    jxl::jpeg::JpegParserState parser_state;
+    JXL_RETURN_IF_ERROR(jxl::jpeg::ReadJpegHeaderPhase(
+        buffer, size, &parser_state, jpeg_data.get()));
+    can_stream_jpeg = jxl::CanStreamJpegFrame(
+        frame_settings->values.cparams, jpeg_data->width, jpeg_data->height,
+        *jpeg_data, prepass, parser_state.is_progressive,
+        frame_settings->enc->store_jpeg_metadata,
+        frame_settings->enc->metadata.m.num_extra_channels);
+    JXL_RETURN_IF_ERROR(
+        jxl::jpeg::ReadJpegRest(buffer, size, &parser_state, jpeg_data.get()));
     return true;
   };
   jxl::Status status = decode_jpg();
@@ -2519,6 +2534,7 @@ JxlEncoderStatus JxlEncoderAddJPEGFrame(
         frame_settings->enc, "jumb", blobs.jumbf.data(), blobs.jumbf.size(),
         TO_JXL_BOOL(frame_settings->values.cparams.jpeg_compress_boxes));
   }
+  std::vector<uint8_t> jpeg_metadata;
   if (frame_settings->enc->store_jpeg_metadata) {
     if (!frame_settings->values.cparams.jpeg_keep_exif ||
         !frame_settings->values.cparams.jpeg_keep_xmp) {
@@ -2526,7 +2542,6 @@ JxlEncoderStatus JxlEncoderAddJPEGFrame(
                            "Need to preserve EXIF and XMP to allow JPEG "
                            "bitstream reconstruction");
     }
-    std::vector<uint8_t> jpeg_metadata;
     if (!jxl::jpeg::EncodeJPEGData(&frame_settings->enc->memory_manager,
                                    *jpeg_data, &jpeg_metadata,
                                    frame_settings->values.cparams)) {
@@ -2534,7 +2549,6 @@ JxlEncoderStatus JxlEncoderAddJPEGFrame(
           frame_settings->enc, JXL_ENC_ERR_JBRD,
           "JPEG bitstream reconstruction data cannot be encoded");
     }
-    frame_settings->enc->jpeg_metadata = jpeg_metadata;
   }
 
   jxl::JxlEncoderChunkedFrameAdapter frame_data(
@@ -2547,11 +2561,13 @@ JxlEncoderStatus JxlEncoderAddJPEGFrame(
       queued_frame, jxl::JxlEncoderQueuedFrame,
       (&frame_settings->enc->memory_manager,
        jxl::JxlEncoderQueuedFrame{
-           frame_settings->values, std::move(frame_data), {}}),
+           frame_settings->values, std::move(frame_data), {}, {}}),
       JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_OOM,
                     "can not allocate queued frame"));
   queued_frame->ec_initialized.resize(
       frame_settings->enc->metadata.m.num_extra_channels);
+  queued_frame->jpeg_metadata = std::move(jpeg_metadata);
+  queued_frame->can_stream_jpeg = can_stream_jpeg;
 
   QueueFrame(frame_settings, queued_frame);
   return JxlErrorOrStatus::Success();
@@ -2741,7 +2757,7 @@ JxlEncoderStatus JxlEncoderAddImageFrameInternal(
       queued_frame, jxl::JxlEncoderQueuedFrame,
       (&frame_settings->enc->memory_manager,
        jxl::JxlEncoderQueuedFrame{
-           frame_settings->values, std::move(frame_data), {}}),
+           frame_settings->values, std::move(frame_data), {}, {}}),
       JXL_API_ERROR(frame_settings->enc, JXL_ENC_ERR_OOM,
                     "can not allocate queued frame"));
 
