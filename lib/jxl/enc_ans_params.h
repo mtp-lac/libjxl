@@ -110,6 +110,10 @@ struct HistogramParams {
   bool force_huffman = false;
   bool initialize_global_state = true;
   bool streaming_mode = false;
+  // Store encoded histograms in EntropyEncodingData for later output
+  // (streaming storage) without the other streaming-mode histogram
+  // heuristics (fixed uint configs, log_alpha_size 8 is kept).
+  bool streaming_storage = false;
   bool add_missing_symbols = false;
   bool add_fixed_histograms = false;
 };

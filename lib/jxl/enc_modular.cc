@@ -708,6 +708,11 @@ Status ModularFrameEncoder::Init(const FrameHeader& frame_header,
   return true;
 }
 
+void ModularFrameEncoder::UseNonStreamingHistogramParams() {
+  stream_options_[0].histogram_params =
+      HistogramParams::ForModular(cparams_, {}, false);
+}
+
 Status ModularFrameEncoder::ComputeEncodingData(
     const FrameHeader& frame_header, const ImageMetadata& metadata,
     Image3F* JXL_RESTRICT color, const std::vector<ImageF>& extra_channels,

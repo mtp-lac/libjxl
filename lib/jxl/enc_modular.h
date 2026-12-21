@@ -60,6 +60,11 @@ class ModularFrameEncoder {
   Status EncodeStream(BitWriter* writer, AuxOut* aux_out, LayerType layer,
                       const ModularStreamId& stream);
 
+  // Replaces the streaming histogram parameters with the one-shot
+  // ones, so per-stream modular encoding matches the one-shot
+  // transcode (two-pass band-streamed JPEG transcoding).
+  void UseNonStreamingHistogramParams();
+
   void ClearStreamData(const ModularStreamId& stream);
   void ClearModularStreamData();
   size_t ComputeStreamingAbsoluteAcGroupId(

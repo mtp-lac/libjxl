@@ -19,6 +19,7 @@
 #include "lib/jxl/base/rect.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/coeff_order.h"
+#include "lib/jxl/enc_coeff_order.h"
 #include "lib/jxl/coeff_order_fwd.h"
 #include "lib/jxl/common.h"
 #include "lib/jxl/dct_util.h"
@@ -63,15 +64,9 @@ std::pair<uint32_t, uint32_t> ComputeUsedOrders(
   return {ret, ret_customize};
 }
 
-Status ComputeCoeffOrder(SpeedTier speed, const ACImage& ac_image,
-                         const AcStrategyImage& ac_strategy,
-                         const FrameDimensions& frame_dim,
-                         uint32_t& all_used_orders, uint32_t prev_used_acs,
-                         uint32_t current_used_acs,
-                         uint32_t current_used_orders,
-                         coeff_order_t* JXL_RESTRICT order) {
-  JxlMemoryManager* memory_manager = ac_strategy.memory_manager();
-  std::vector<int64_t> num_zeros(kCoeffOrderMaxSize);
+CoeffOrderZeroCounter::CoeffOrderZeroCounter(SpeedTier speed,
+                                             uint32_t current_used_orders)
+    : num_zeros_(kCoeffOrderMaxSize) {
   // If compressing at high speed and only using 8x8 DCTs, only consider a
   // subset of blocks.
   double block_fraction = 1.0f;
@@ -82,23 +77,29 @@ Status ComputeCoeffOrder(SpeedTier speed, const ACImage& ac_image,
   }
   // No need to compute number of zero coefficients if all orders are the
   // default.
-  if (current_used_orders != 0) {
-    uint64_t threshold =
-        (std::numeric_limits<uint64_t>::max() >> 32) * block_fraction;
-    uint64_t s[2] = {static_cast<uint64_t>(0x94D049BB133111EBull),
-                     static_cast<uint64_t>(0xBF58476D1CE4E5B9ull)};
-    // Xorshift128+ adapted from xorshift128+-inl.h
-    auto use_sample = [&]() {
-      auto s1 = s[0];
-      const auto s0 = s[1];
-      const auto bits = s1 + s0;  // b, c
-      s[0] = s0;
-      s1 ^= s1 << 23;
-      s1 ^= s0 ^ (s1 >> 18) ^ (s0 >> 5);
-      s[1] = s1;
-      return (bits >> 32) <= threshold;
-    };
+  count_zeros_ = current_used_orders != 0;
+  threshold_ = (std::numeric_limits<uint64_t>::max() >> 32) * block_fraction;
+}
 
+bool CoeffOrderZeroCounter::UseSample() {
+  // Xorshift128+ adapted from xorshift128+-inl.h
+  auto s1 = rng_state_[0];
+  const auto s0 = rng_state_[1];
+  const auto bits = s1 + s0;  // b, c
+  rng_state_[0] = s0;
+  s1 ^= s1 << 23;
+  s1 ^= s0 ^ (s1 >> 18) ^ (s0 >> 5);
+  rng_state_[1] = s1;
+  return (bits >> 32) <= threshold_;
+}
+
+Status CoeffOrderZeroCounter::Accumulate(const ACImage& ac_image,
+                                         const AcStrategyImage& ac_strategy,
+                                         const FrameDimensions& frame_dim) {
+  memory_manager_ = ac_strategy.memory_manager();
+  if (!count_zeros_) return true;
+  std::vector<int64_t>& num_zeros = num_zeros_;
+  auto use_sample = [this]() { return UseSample(); };
     // Count number of zero coefficients, separately for each DCT band.
     // TODO(veluca): precompute when doing DCT.
     for (size_t group_index = 0; group_index < frame_dim.num_groups;
@@ -151,7 +152,16 @@ Status ComputeCoeffOrder(SpeedTier speed, const ACImage& ac_image,
         }
       }
     }
-  }
+  return true;
+}
+
+Status CoeffOrderZeroCounter::Finalize(uint32_t& all_used_orders,
+                                       uint32_t prev_used_acs,
+                                       uint32_t current_used_acs,
+                                       uint32_t current_used_orders,
+                                       coeff_order_t* JXL_RESTRICT order) const {
+  const std::vector<int64_t>& num_zeros = num_zeros_;
+  JxlMemoryManager* memory_manager = memory_manager_;
   struct PosAndCount {
     uint32_t pos;
     // Saving index breaks the ties for non-stable sort
@@ -234,6 +244,19 @@ Status ComputeCoeffOrder(SpeedTier speed, const ACImage& ac_image,
   }
   all_used_orders |= current_used_orders;
   return true;
+}
+
+Status ComputeCoeffOrder(SpeedTier speed, const ACImage& ac_image,
+                         const AcStrategyImage& ac_strategy,
+                         const FrameDimensions& frame_dim,
+                         uint32_t& all_used_orders, uint32_t prev_used_acs,
+                         uint32_t current_used_acs,
+                         uint32_t current_used_orders,
+                         coeff_order_t* JXL_RESTRICT order) {
+  CoeffOrderZeroCounter counter(speed, current_used_orders);
+  JXL_RETURN_IF_ERROR(counter.Accumulate(ac_image, ac_strategy, frame_dim));
+  return counter.Finalize(all_used_orders, prev_used_acs, current_used_acs,
+                          current_used_orders, order);
 }
 
 namespace {

@@ -19,6 +19,7 @@
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/dct_util.h"
 #include "lib/jxl/enc_ans.h"
+#include "lib/jxl/enc_coeff_order.h"
 #include "lib/jxl/enc_bit_writer.h"
 #include "lib/jxl/enc_params.h"
 #include "lib/jxl/enc_progressive_split.h"
@@ -57,6 +58,22 @@ struct PassesEncoderState {
   bool streaming_mode = false;
   bool initialize_global_state = true;
   size_t dc_group_index = 0;
+
+  // Band-streamed JPEG transcoding with two-pass density parity:
+  // statistics sweeps precompute the DC thresholds, coefficient
+  // orders, and AC entropy codes of the one-shot transcode.
+  bool jpeg_two_pass = false;
+  // Statistics sweep mode: 0 = encode, 1 = accumulate zero counts,
+  // 2 = accumulate token histograms.
+  int jpeg_stats_mode = 0;
+  CoeffOrderZeroCounter* jpeg_zero_counter = nullptr;
+  std::vector<Histogram>* jpeg_hist_builder = nullptr;
+  std::vector<TokenValueStats>* jpeg_value_stats = nullptr;
+  size_t* jpeg_total_tokens = nullptr;
+  // Whole-image luma DC histogram (2048 entries), valid when
+  // jpeg_dc_counts_valid.
+  std::vector<uint32_t> jpeg_dc_counts;
+  bool jpeg_dc_counts_valid = false;
 
   // Per-pass DCT coefficients for the image. One row per group.
   std::vector<std::unique_ptr<ACImage>> coeffs;

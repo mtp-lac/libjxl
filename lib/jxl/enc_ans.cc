@@ -711,12 +711,12 @@ Histogram HistogramFromSymbolInfo(
 
 Status EntropyEncodingData::ChooseUintConfigs(
     JxlMemoryManager* memory_manager, const HistogramParams& params,
-    const std::vector<std::vector<Token>>& tokens,
+    const std::vector<TokenValueStats>& value_stats,
     std::vector<Histogram>& clustered_histograms) {
   // Set sane default `log_alpha_size`.
   if (use_prefix_code) {
     log_alpha_size = PREFIX_MAX_BITS;
-  } else if (params.streaming_mode) {
+  } else if (params.streaming_mode || params.streaming_storage) {
     // TODO(szabadka) Figure out if we can use lower values here.
     log_alpha_size = 8;
   } else if (lz77.enabled) {
@@ -738,7 +738,7 @@ Status EntropyEncodingData::ChooseUintConfigs(
   }
   // Even if the uint config is adaptive, just stick with the default in
   // streaming mode.
-  if (params.streaming_mode) {
+  if (params.streaming_mode && !params.streaming_storage) {
     return true;
   }
 
@@ -789,10 +789,13 @@ Status EntropyEncodingData::ChooseUintConfigs(
 
   // TODO(veluca): do not ignore lz77 commands.
 
-  for (const auto& stream : tokens) {
-    for (const auto& token : stream) {
-      size_t histo = context_map[token.context];
-      histo_volume[histo + (token.is_lz77_length ? num_histo : 0)]++;
+  for (size_t ctx = 0; ctx < value_stats.size(); ++ctx) {
+    size_t histo = context_map[ctx];
+    for (const auto& entry : value_stats[ctx].values) {
+      histo_volume[histo] += entry.second;
+    }
+    for (const auto& entry : value_stats[ctx].lz77_values) {
+      histo_volume[histo + num_histo] += entry.second;
     }
   }
   size_t max_histo_volume = 0;
@@ -805,11 +808,17 @@ Status EntropyEncodingData::ChooseUintConfigs(
   std::vector<uint32_t> transposed(histo_offset[num_histo * 2] + max_vec_size);
   {
     std::vector<size_t> next_offset = histo_offset;  // copy
-    for (const auto& stream : tokens) {
-      for (const auto& token : stream) {
-        size_t histo =
-            context_map[token.context] + (token.is_lz77_length ? num_histo : 0);
-        transposed[next_offset[histo]++] = token.value;
+    for (size_t ctx = 0; ctx < value_stats.size(); ++ctx) {
+      size_t histo = context_map[ctx];
+      for (const auto& entry : value_stats[ctx].values) {
+        for (uint32_t i = 0; i < entry.second; ++i) {
+          transposed[next_offset[histo]++] = entry.first;
+        }
+      }
+      for (const auto& entry : value_stats[ctx].lz77_values) {
+        for (uint32_t i = 0; i < entry.second; ++i) {
+          transposed[next_offset[histo + num_histo]++] = entry.first;
+        }
       }
     }
   }
@@ -913,7 +922,7 @@ Status EntropyEncodingData::ChooseUintConfigs(
 // Returns cost (in bits).
 StatusOr<size_t> EntropyEncodingData::BuildAndStoreEntropyCodes(
     JxlMemoryManager* memory_manager, const HistogramParams& params,
-    const std::vector<std::vector<Token>>& tokens,
+    const std::vector<TokenValueStats>& value_stats,
     const std::vector<Histogram>& builder, BitWriter* writer, LayerType layer,
     AuxOut* aux_out) {
   const size_t prev_histograms = encoding_info.size();
@@ -963,8 +972,8 @@ StatusOr<size_t> EntropyEncodingData::BuildAndStoreEntropyCodes(
     }
   }
 
-  JXL_RETURN_IF_ERROR(
-      ChooseUintConfigs(memory_manager, params, tokens, clustered_histograms));
+  JXL_RETURN_IF_ERROR(ChooseUintConfigs(memory_manager, params, value_stats,
+                                        clustered_histograms));
 
   SizeWriter size_writer;  // Used if writer == nullptr to estimate costs.
   size_t cost = use_prefix_code ? 1 : 3;
@@ -992,7 +1001,7 @@ StatusOr<size_t> EntropyEncodingData::BuildAndStoreEntropyCodes(
     encoding_info.emplace_back();
     encoding_info.back().resize(alphabet_size);
     BitWriter* histo_writer = writer;
-    if (params.streaming_mode) {
+    if (params.streaming_mode || params.streaming_storage) {
       encoded_histograms.emplace_back(memory_manager);
       histo_writer = &encoded_histograms.back();
     }
@@ -1011,7 +1020,7 @@ StatusOr<size_t> EntropyEncodingData::BuildAndStoreEntropyCodes(
     } else {
       JXL_RETURN_IF_ERROR(body());
     }
-    if (params.streaming_mode && writer) {
+    if ((params.streaming_mode || params.streaming_storage) && writer) {
       JXL_RETURN_IF_ERROR(writer->AppendUnaligned(*histo_writer));
     }
   }
@@ -1076,6 +1085,152 @@ Status EncodeHistograms(const EntropyEncodingData& codes, BitWriter* writer,
         return true;
       },
       /*finished_histogram=*/true);
+}
+
+namespace {
+
+// Shared tail of histogram building: given per-context histograms
+// and token value statistics, decides prefix coding, adds fixed
+// histograms when requested, and builds/stores the entropy codes.
+StatusOr<size_t> BuildEntropyCodesFromBuilder(
+    JxlMemoryManager* memory_manager, const HistogramParams& params,
+    std::vector<Histogram> builder,
+    const std::vector<TokenValueStats>& value_stats, size_t total_tokens,
+    EntropyEncodingData* codes, BitWriter* writer, LayerType layer,
+    AuxOut* aux_out) {
+  const size_t num_contexts = builder.size();
+  if (params.add_missing_symbols) {
+    for (size_t c = 0; c < num_contexts; ++c) {
+      for (int symbol = 0; symbol < ANS_MAX_ALPHABET_SIZE; ++symbol) {
+        builder[c].Add(symbol);
+      }
+    }
+  }
+
+  if (params.initialize_global_state) {
+    bool use_prefix_code =
+        params.force_huffman || total_tokens < 100 ||
+        params.clustering == HistogramParams::ClusteringType::kFastest ||
+        ans_fuzzer_friendly_;
+    if (!use_prefix_code) {
+      bool all_singleton = true;
+      for (size_t i = 0; i < num_contexts; i++) {
+        if (builder[i].ShannonEntropy() >= 1e-5) {
+          all_singleton = false;
+        }
+      }
+      if (all_singleton) {
+        use_prefix_code = true;
+      }
+    }
+    codes->use_prefix_code = use_prefix_code;
+  }
+
+  if (params.add_fixed_histograms) {
+    // TODO(szabadka) Add more fixed histograms.
+    // TODO(szabadka) Reduce alphabet size by choosing a non-default
+    // uint_config.
+    const size_t alphabet_size = ANS_MAX_ALPHABET_SIZE;
+    codes->log_alpha_size = 8;
+    JXL_ENSURE(alphabet_size == 1u << codes->log_alpha_size);
+    static_assert(ANS_MAX_ALPHABET_SIZE <= ANS_TAB_SIZE,
+                  "Alphabet does not fit table");
+    codes->encoding_info.emplace_back();
+    codes->encoding_info.back().resize(alphabet_size);
+    codes->encoded_histograms.emplace_back(memory_manager);
+    BitWriter* histo_writer = &codes->encoded_histograms.back();
+    JXL_RETURN_IF_ERROR(histo_writer->WithMaxBits(
+        256 + alphabet_size * 24, LayerType::Header, nullptr,
+        [&]() -> Status {
+          JXL_ASSIGN_OR_RETURN(
+              size_t ans_cost,
+              codes->BuildAndStoreANSEncodingData(
+                  memory_manager, params.ans_histogram_strategy,
+                  Histogram::Flat(alphabet_size, ANS_TAB_SIZE),
+                  histo_writer));
+          (void)ans_cost;
+          return true;
+        }));
+  }
+
+  return codes->BuildAndStoreEntropyCodes(memory_manager, params,
+                                          value_stats, builder, writer,
+                                          layer, aux_out);
+}
+
+}  // namespace
+
+Status AccumulateTokenHistograms(const HistogramParams& params,
+                                 const std::vector<Token>& tokens,
+                                 std::vector<Histogram>* builder,
+                                 std::vector<TokenValueStats>* value_stats,
+                                 size_t* total_tokens) {
+  HybridUintConfig uint_config = params.UintConfig();
+  if (ans_fuzzer_friendly_) {
+    uint_config = HybridUintConfig(10, 0, 0);
+  }
+  const size_t num_contexts = builder->size();
+  if (value_stats != nullptr) {
+    JXL_ENSURE(value_stats->size() == num_contexts);
+  }
+  for (const auto& token : tokens) {
+    JXL_ENSURE(!token.is_lz77_length);
+    JXL_DASSERT(token.context < num_contexts);
+    (*total_tokens)++;
+    uint32_t tok, nbits, bits;
+    uint_config.Encode(token.value, &tok, &nbits, &bits);
+    (*builder)[token.context].Add(tok);
+    if (value_stats != nullptr) {
+      (*value_stats)[token.context].values[token.value]++;
+    }
+  }
+  return true;
+}
+
+StatusOr<size_t> BuildAndEncodeHistogramsFromBuilder(
+    JxlMemoryManager* memory_manager, const HistogramParams& params,
+    std::vector<Histogram> builder,
+    const std::vector<TokenValueStats>& value_stats, size_t total_tokens,
+    EntropyEncodingData* codes, BitWriter* writer, LayerType layer,
+    AuxOut* aux_out) {
+  const size_t num_contexts = builder.size();
+  codes->lz77.enabled = false;
+  codes->lz77.nonserialized_distance_context = num_contexts;
+  codes->lz77.min_symbol = params.force_huffman ? 512 : 224;
+  if (ans_fuzzer_friendly_) {
+    codes->lz77.length_uint_config = HybridUintConfig(10, 0, 0);
+    codes->lz77.min_symbol = 2048;
+  }
+  size_t cost = 0;
+  const auto& body = [&]() -> Status {
+    if (writer) {
+      JXL_RETURN_IF_ERROR(Bundle::Write(codes->lz77, writer, layer, aux_out));
+    } else {
+      size_t ebits, bits;
+      JXL_RETURN_IF_ERROR(Bundle::CanEncode(codes->lz77, &ebits, &bits));
+      cost += bits;
+    }
+    JXL_ASSIGN_OR_RETURN(
+        size_t entropy_bits,
+        BuildEntropyCodesFromBuilder(memory_manager, params, builder,
+                                     value_stats, total_tokens, codes, writer,
+                                     layer, aux_out));
+    cost += entropy_bits;
+    return true;
+  };
+  if (writer) {
+    const size_t max_contexts = std::min(num_contexts, kClustersLimit);
+    JXL_RETURN_IF_ERROR(writer->WithMaxBits(
+        128 + num_contexts * 40 + max_contexts * 96, layer, aux_out, body,
+        /*finished_histogram=*/true));
+  } else {
+    JXL_RETURN_IF_ERROR(body());
+  }
+  if (aux_out != nullptr) {
+    aux_out->layer(layer).num_clustered_histograms +=
+        codes->encoding_info.size();
+  }
+  return cost;
 }
 
 StatusOr<size_t> BuildAndEncodeHistograms(
@@ -1157,65 +1312,21 @@ StatusOr<size_t> BuildAndEncodeHistograms(
       }
     }
 
-    if (params.add_missing_symbols) {
-      for (size_t c = 0; c < num_contexts; ++c) {
-        for (int symbol = 0; symbol < ANS_MAX_ALPHABET_SIZE; ++symbol) {
-          builder[c].Add(symbol);
+    std::vector<TokenValueStats> value_stats(num_contexts);
+    for (const auto& stream : tokens) {
+      for (const auto& token : stream) {
+        if (token.is_lz77_length) {
+          value_stats[token.context].lz77_values[token.value]++;
+        } else {
+          value_stats[token.context].values[token.value]++;
         }
       }
     }
-
-    if (params.initialize_global_state) {
-      bool use_prefix_code =
-          params.force_huffman || total_tokens < 100 ||
-          params.clustering == HistogramParams::ClusteringType::kFastest ||
-          ans_fuzzer_friendly_;
-      if (!use_prefix_code) {
-        bool all_singleton = true;
-        for (size_t i = 0; i < num_contexts; i++) {
-          if (builder[i].ShannonEntropy() >= 1e-5) {
-            all_singleton = false;
-          }
-        }
-        if (all_singleton) {
-          use_prefix_code = true;
-        }
-      }
-      codes->use_prefix_code = use_prefix_code;
-    }
-
-    if (params.add_fixed_histograms) {
-      // TODO(szabadka) Add more fixed histograms.
-      // TODO(szabadka) Reduce alphabet size by choosing a non-default
-      // uint_config.
-      const size_t alphabet_size = ANS_MAX_ALPHABET_SIZE;
-      codes->log_alpha_size = 8;
-      JXL_ENSURE(alphabet_size == 1u << codes->log_alpha_size);
-      static_assert(ANS_MAX_ALPHABET_SIZE <= ANS_TAB_SIZE,
-                    "Alphabet does not fit table");
-      codes->encoding_info.emplace_back();
-      codes->encoding_info.back().resize(alphabet_size);
-      codes->encoded_histograms.emplace_back(memory_manager);
-      BitWriter* histo_writer = &codes->encoded_histograms.back();
-      JXL_RETURN_IF_ERROR(histo_writer->WithMaxBits(
-          256 + alphabet_size * 24, LayerType::Header, nullptr,
-          [&]() -> Status {
-            JXL_ASSIGN_OR_RETURN(
-                size_t ans_cost,
-                codes->BuildAndStoreANSEncodingData(
-                    memory_manager, params.ans_histogram_strategy,
-                    Histogram::Flat(alphabet_size, ANS_TAB_SIZE),
-                    histo_writer));
-            (void)ans_cost;
-            return true;
-          }));
-    }
-
-    // Encode histograms.
     JXL_ASSIGN_OR_RETURN(
         size_t entropy_bits,
-        codes->BuildAndStoreEntropyCodes(memory_manager, params, tokens,
-                                         builder, writer, layer, aux_out));
+        BuildEntropyCodesFromBuilder(memory_manager, params, builder,
+                                     value_stats, total_tokens, codes,
+                                     writer, layer, aux_out));
     cost += entropy_bits;
     return true;
   };

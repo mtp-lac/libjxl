@@ -13,6 +13,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "lib/jxl/ans_params.h"
@@ -93,6 +95,14 @@ struct SizeWriter {
   void Write(size_t num, size_t bits) { size += num; }
 };
 
+// Per-context token value statistics: value -> count, split by
+// LZ77-length tokens. Sufficient to choose hybrid uint configs
+// without retaining the tokens themselves.
+struct TokenValueStats {
+  std::unordered_map<uint32_t, uint32_t> values;
+  std::unordered_map<uint32_t, uint32_t> lz77_values;
+};
+
 struct EntropyEncodingData {
   std::vector<std::vector<ANSEncSymbolInfo>> encoding_info;
   bool use_prefix_code;
@@ -104,7 +114,7 @@ struct EntropyEncodingData {
 
   StatusOr<size_t> BuildAndStoreEntropyCodes(
       JxlMemoryManager* memory_manager, const HistogramParams& params,
-      const std::vector<std::vector<Token>>& tokens,
+      const std::vector<TokenValueStats>& value_stats,
       const std::vector<Histogram>& builder, BitWriter* writer, LayerType layer,
       AuxOut* aux_out);
 
@@ -116,7 +126,7 @@ struct EntropyEncodingData {
  private:
   Status ChooseUintConfigs(JxlMemoryManager* memory_manager,
                            const HistogramParams& params,
-                           const std::vector<std::vector<Token>>& tokens,
+                           const std::vector<TokenValueStats>& value_stats,
                            std::vector<Histogram>& clustered_histograms);
 };
 
@@ -133,6 +143,28 @@ Status EncodeHistograms(const EntropyEncodingData& codes, BitWriter* writer,
 StatusOr<size_t> BuildAndEncodeHistograms(
     JxlMemoryManager* memory_manager, const HistogramParams& params,
     size_t num_contexts, std::vector<std::vector<Token>>& tokens,
+    EntropyEncodingData* codes, BitWriter* writer, LayerType layer,
+    AuxOut* aux_out);
+
+// Accumulates one token stream into per-context histograms and token
+// value statistics. `builder` and `value_stats` (when non-null) must
+// be sized to the number of contexts. LZ77-length tokens are not
+// supported; the caller must not have applied LZ77.
+Status AccumulateTokenHistograms(const HistogramParams& params,
+                                 const std::vector<Token>& tokens,
+                                 std::vector<Histogram>* builder,
+                                 std::vector<TokenValueStats>* value_stats,
+                                 size_t* total_tokens);
+
+// Builds entropy codes from accumulated histograms and token value
+// statistics (see AccumulateTokenHistograms), without retaining the
+// tokens. LZ77 is disabled. With params.streaming_storage, the
+// encoded histograms are stored in `codes` for EncodeHistograms and
+// `writer` may be nullptr.
+StatusOr<size_t> BuildAndEncodeHistogramsFromBuilder(
+    JxlMemoryManager* memory_manager, const HistogramParams& params,
+    std::vector<Histogram> builder,
+    const std::vector<TokenValueStats>& value_stats, size_t total_tokens,
     EntropyEncodingData* codes, BitWriter* writer, LayerType layer,
     AuxOut* aux_out);
 

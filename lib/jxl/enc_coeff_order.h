@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <utility>
+#include <vector>
 
 #include "lib/jxl/base/compiler_specific.h"
 #include "lib/jxl/base/rect.h"
@@ -40,6 +41,34 @@ Status ComputeCoeffOrder(SpeedTier speed, const ACImage& acs,
                          uint32_t current_used_acs,
                          uint32_t current_used_orders,
                          coeff_order_t* JXL_RESTRICT order);
+
+// Accumulates zero-coefficient counts over successive coefficient
+// images (e.g. streaming patches visited in raster order) and derives
+// coefficient orders from the totals. Feeding the patches of a frame
+// in raster order yields the same orders as ComputeCoeffOrder on the
+// whole frame, including its block sampling sequence.
+class CoeffOrderZeroCounter {
+ public:
+  CoeffOrderZeroCounter(SpeedTier speed, uint32_t current_used_orders);
+
+  Status Accumulate(const ACImage& ac_image,
+                    const AcStrategyImage& ac_strategy,
+                    const FrameDimensions& frame_dim);
+
+  Status Finalize(uint32_t& all_used_orders, uint32_t prev_used_acs,
+                  uint32_t current_used_acs, uint32_t current_used_orders,
+                  coeff_order_t* JXL_RESTRICT order) const;
+
+ private:
+  bool UseSample();
+
+  std::vector<int64_t> num_zeros_;
+  uint64_t threshold_ = 0;
+  uint64_t rng_state_[2] = {static_cast<uint64_t>(0x94D049BB133111EBull),
+                            static_cast<uint64_t>(0xBF58476D1CE4E5B9ull)};
+  bool count_zeros_ = false;
+  JxlMemoryManager* memory_manager_ = nullptr;
+};
 
 Status EncodeCoeffOrders(uint16_t used_orders,
                          const coeff_order_t* JXL_RESTRICT order,

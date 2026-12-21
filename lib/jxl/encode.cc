@@ -2490,6 +2490,7 @@ JxlEncoderStatus JxlEncoderAddJPEGFrame(
           jxl::JxlEncoderChunkedFrameAdapter::JpegBandSource>();
       band_source->input.assign(buffer, buffer + size);
       band_source->parser_state = std::move(parser_state);
+      band_source->scan_start_pos = band_source->parser_state.pos;
       band_source->scan_decoder =
           jxl::make_unique<jxl::jpeg::JpegScanDecoder>();
       JXL_RETURN_IF_ERROR(band_source->scan_decoder->Init(

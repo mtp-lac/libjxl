@@ -365,7 +365,11 @@ typedef enum {
    * fall back to the one-shot transcode, with output identical to
    * buffering 0. Band-streamed output decodes to the same pixels and
    * reconstructs the same JPEG as the one-shot transcode, but is not
-   * byte-identical to it.
+   * byte-identical to it. At effort tiers above the slowest, the
+   * encoder first runs statistics sweeps over the bands so the
+   * streamed output matches the one-shot compression density (at
+   * some extra encoding time); entropy-data errors then surface
+   * before any frame output is produced.
    */
   JXL_ENC_FRAME_SETTING_BUFFERING = 34,
 

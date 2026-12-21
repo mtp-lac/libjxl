@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one-shot transcode with byte-identical output. With band-streamed
   transcoding, entropy-data errors are reported by
   `JxlEncoderProcessOutput` instead of `JxlEncoderAddJPEGFrame`.
+  Band-streamed transcoding runs statistics sweeps over the bands
+  first (except at the slowest effort tiers), so its output matches
+  the one-shot compression density while peak memory stays
+  band-bounded.
 
 ### Fixed
 

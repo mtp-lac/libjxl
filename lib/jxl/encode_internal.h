@@ -228,6 +228,9 @@ class JxlEncoderChunkedFrameAdapter {
     std::vector<uint8_t> input;
     jpeg::JpegParserState parser_state;
     std::unique_ptr<jpeg::JpegScanDecoder> scan_decoder;
+    // Byte offset of the scan data, for restarting the scan decoder
+    // between statistics sweeps.
+    size_t scan_start_pos = 0;
     // Per-component band coefficient buffers and their first block row.
     std::vector<std::vector<int16_t>> band_coeffs;
     std::vector<size_t> band_y0;

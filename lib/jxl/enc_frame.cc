@@ -981,6 +981,32 @@ Status FinishJpegBand(JxlEncoderChunkedFrameAdapter& frame_data,
 // should not happen): decode the whole scan into the components'
 // coefficient arrays and finish the parse, so the full-frame accessor
 // works as usual.
+// Restarts the scan decoder of a band source so the scan can be
+// decoded again (statistics sweeps). Reconstruction bookkeeping
+// recorded by earlier sweeps is discarded; the final sweep records
+// it again identically.
+Status ResetJpegBandScan(JxlEncoderChunkedFrameAdapter& frame_data,
+                         jpeg::JPEGData* jpeg_data) {
+  auto* band = frame_data.GetJpegBandSource();
+  JXL_ENSURE(band != nullptr && !band->finished);
+  JXL_ENSURE(jpeg_data->scan_info.size() == 1);
+  jpeg_data->scan_info[0].reset_points.clear();
+  jpeg_data->scan_info[0].extra_zero_runs.clear();
+  // JpegScanDecoder::Init marks the scan's coefficients in the
+  // progression table; clear it so the scan can be initialized
+  // again (band frames have exactly one scan).
+  memset(band->parser_state.scan_progression, 0,
+         sizeof(band->parser_state.scan_progression));
+  band->scan_decoder = jxl::make_unique<jpeg::JpegScanDecoder>();
+  JXL_RETURN_IF_ERROR(band->scan_decoder->Init(
+      band->input.data(), band->input.size(), band->scan_start_pos,
+      band->parser_state.dc_huff_lut, band->parser_state.ac_huff_lut,
+      band->parser_state.scan_progression,
+      band->parser_state.is_progressive, jpeg_data));
+  band->band_dc_y = static_cast<size_t>(-1);
+  return true;
+}
+
 Status MaterializeJpegBandCoeffs(JxlEncoderChunkedFrameAdapter& frame_data,
                                  jpeg::JPEGData* jpeg_data,
                                  JxlMemoryManager* memory_manager,
@@ -1102,7 +1128,15 @@ Status ComputeJpegTranscodeGlobals(const jpeg::JPEGData& jpeg_data,
       static_cast<size_t>(luma.width_in_blocks) * luma.height_in_blocks;
   std::vector<size_t> dc_counts(2048, 0);
   size_t sampled_dc = 0;
-  if (threshold_mode != JpegDcThresholdMode::kFixed) {
+  if (enc_state->jpeg_dc_counts_valid) {
+    // Two-pass band transcoding: thresholds from the whole-image
+    // histogram accumulated by the statistics sweep.
+    JXL_ENSURE(enc_state->jpeg_dc_counts.size() == 2048);
+    for (size_t i = 0; i < 2048; ++i) {
+      dc_counts[i] = enc_state->jpeg_dc_counts[i];
+    }
+    sampled_dc = total_dc;
+  } else if (threshold_mode != JpegDcThresholdMode::kFixed) {
     for (size_t by = histo_y0; by < histo_y1; ++by) {
       const int16_t* row = accessor.BlockRow(1, by);
       for (size_t bx = 0; bx < luma.width_in_blocks; ++bx) {
@@ -1475,6 +1509,10 @@ Status ComputeVarDCTEncodingData(const FrameHeader& frame_header,
 
 Status ComputeAllCoeffOrders(PassesEncoderState& enc_state,
                              const FrameDimensions& frame_dim) {
+  if (enc_state.jpeg_two_pass) {
+    // Coefficient orders were precomputed by the statistics sweeps.
+    return true;
+  }
   auto used_orders_info = ComputeUsedOrders(
       enc_state.cparams.speed_tier, enc_state.shared.ac_strategy,
       Rect(enc_state.shared.raw_quant_field));
@@ -1575,6 +1613,11 @@ Status EncodeGlobalACInfo(PassesEncoderState* enc_state, BitWriter* writer,
   }
 
   for (size_t i = 0; i < enc_state->progressive_splitter.GetNumPasses(); i++) {
+    if (enc_state->jpeg_two_pass) {
+      // Entropy codes were precomputed by the statistics sweeps and
+      // are written by OutputAcGlobal.
+      continue;
+    }
     // Encode coefficient orders.
     if (!enc_state->streaming_mode) {
       size_t order_bits = 0;
@@ -2016,13 +2059,34 @@ Status ComputeEncodingData(
           frame_header, linear, &color, group_rect, cms, pool, &enc_modular,
           &enc_state, aux_out));
     }
-    JXL_RETURN_IF_ERROR(ComputeAllCoeffOrders(enc_state, frame_dim));
-    if (!enc_state.streaming_mode) {
-      shared.num_histograms = 1;
-      enc_state.histogram_idx.resize(frame_dim.num_groups);
+    if (enc_state.jpeg_stats_mode == 1) {
+      // Statistics sweep: accumulate zero counts for the global
+      // coefficient orders; tokenization and group encoding are
+      // skipped.
+      JXL_ENSURE(enc_state.jpeg_zero_counter != nullptr);
+      JXL_RETURN_IF_ERROR(enc_state.jpeg_zero_counter->Accumulate(
+          *enc_state.coeffs[0], shared.ac_strategy, frame_dim));
+    } else {
+      JXL_RETURN_IF_ERROR(ComputeAllCoeffOrders(enc_state, frame_dim));
+      if (!enc_state.streaming_mode) {
+        shared.num_histograms = 1;
+        enc_state.histogram_idx.resize(frame_dim.num_groups);
+      }
+      JXL_RETURN_IF_ERROR(
+          TokenizeAllCoefficients(frame_header, pool, &enc_state));
+      if (enc_state.jpeg_stats_mode == 2) {
+        // Statistics sweep: accumulate token histograms and value
+        // statistics for the global entropy codes.
+        JXL_ENSURE(enc_state.jpeg_hist_builder != nullptr);
+        HistogramParams hist_params(enc_state.cparams.speed_tier,
+                                    shared.block_ctx_map.NumACContexts());
+        for (const auto& group_tokens : enc_state.passes[0].ac_tokens) {
+          JXL_RETURN_IF_ERROR(AccumulateTokenHistograms(
+              hist_params, group_tokens, enc_state.jpeg_hist_builder,
+              enc_state.jpeg_value_stats, enc_state.jpeg_total_tokens));
+        }
+      }
     }
-    JXL_RETURN_IF_ERROR(
-        TokenizeAllCoefficients(frame_header, pool, &enc_state));
   }
 
   if (cparams.modular_mode || !extra_channels.empty()) {
@@ -2052,8 +2116,10 @@ Status ComputeEncodingData(
                                     FrameHeader::kSplines);
   }
 
-  JXL_RETURN_IF_ERROR(EncodeGroups(frame_header, &enc_state, &enc_modular, pool,
-                                   group_codes, aux_out));
+  if (enc_state.jpeg_stats_mode == 0) {
+    JXL_RETURN_IF_ERROR(EncodeGroups(frame_header, &enc_state, &enc_modular,
+                                     pool, group_codes, aux_out));
+  }
   if (enc_state.streaming_mode) {
     const size_t group_index = enc_state.dc_group_index;
     enc_modular.ClearStreamData(ModularStreamId::VarDCTDC(group_index));
@@ -2351,9 +2417,11 @@ StatusOr<std::unique_ptr<BitWriter>> OutputAcGlobal(
         memory_manager, enc_state.shared.matrices, writer.get(), LayerType::Ac,
         aux_out, enc_modular));
     size_t num_histo_bits = CeilLog2Nonzero(frame_dim.num_groups);
+    const size_t num_histograms =
+        enc_state.jpeg_two_pass ? 1 : frame_dim.num_dc_groups;
     JXL_RETURN_IF_ERROR(
         writer->WithMaxBits(num_histo_bits, LayerType::Ac, aux_out, [&] {
-          writer->Write(num_histo_bits, frame_dim.num_dc_groups - 1);
+          writer->Write(num_histo_bits, num_histograms - 1);
           return true;
         }));
   }
@@ -2485,6 +2553,132 @@ JXL_NOINLINE Status EncodeFrameStreaming(
     }
     return AppendData(*output_processor, bytes);
   };
+  // Two-pass density parity for band-streamed JPEG transcoding:
+  // statistics sweeps precompute the one-shot transcode's DC
+  // thresholds, coefficient orders, and AC entropy codes, so the
+  // streamed output matches the one-shot density. The sweeps decode
+  // the scan again per sweep; peak memory stays band-bounded. LZ77
+  // must be off for the AC histograms (speed tiers above kTortoise);
+  // slower tiers keep the single-pass streaming behaviour.
+  const bool jpeg_two_pass = jpeg_data && frame_data.HasJpegBandSource() &&
+                             cparams.speed_tier > SpeedTier::kTortoise;
+  if (jpeg_two_pass) {
+    JXL_ENSURE(num_passes == 1);
+    enc_state->jpeg_two_pass = true;
+    enc_state->shared.num_histograms = 1;
+    enc_modular->UseNonStreamingHistogramParams();
+    const size_t group_dim = frame_header.ToFrameDimensions().group_dim;
+    auto* band = frame_data.GetJpegBandSource();
+    const std::array<int, 3> jpeg_c_map = JpegOrder(
+        frame_header.color_transform, jpeg_data->components.size() == 1);
+    const size_t luma_comp = static_cast<size_t>(jpeg_c_map[1]);
+    const jpeg::JPEGComponent& luma = jpeg_data->components[luma_comp];
+    const bool dc_zero =
+        frame_header.color_transform == ColorTransform::kYCbCr;
+    const int32_t qt_dc1 =
+        jpeg_data->quant[luma.quant_idx].values[0];
+
+    auto run_stats_sweep = [&](int stats_mode) -> Status {
+      enc_state->jpeg_stats_mode = stats_mode;
+      size_t sweep_band_dc_y = static_cast<size_t>(-1);
+      for (size_t i = 0; i < dc_group_order.size(); ++i) {
+        size_t dc_ix = dc_group_order[i];
+        size_t dc_y = dc_ix / dc_group_xsize;
+        size_t dc_x = dc_ix % dc_group_xsize;
+        if (dc_y != sweep_band_dc_y) {
+          JXL_RETURN_IF_ERROR(
+              DecodeJpegBand(frame_data, *jpeg_data, dc_y, group_dim));
+          sweep_band_dc_y = dc_y;
+          if (stats_mode == 1) {
+            // Accumulate the whole-image luma DC histogram from
+            // this band (same adjustment as the one-shot globals).
+            const int16_t* coeffs = band->band_coeffs[luma_comp].data();
+            const size_t width = luma.width_in_blocks;
+            for (size_t by = 0; by < band->band_rows[luma_comp]; ++by) {
+              const int16_t* row = coeffs + by * width * kDCTBlockSize;
+              for (size_t bx = 0; bx < width; ++bx) {
+                int idc = row[bx * kDCTBlockSize];
+                if (!dc_zero) {
+                  idc += 1024 / qt_dc1;
+                }
+                enc_state->jpeg_dc_counts[std::min<uint32_t>(
+                    static_cast<uint32_t>(idc + 1024), 2047)]++;
+              }
+            }
+          }
+        }
+        size_t y0 = dc_y * dc_group_size;
+        size_t x0 = dc_x * dc_group_size;
+        size_t ysize = std::min<size_t>(dc_group_size, frame_data.ysize - y0);
+        size_t xsize = std::min<size_t>(dc_group_size, frame_data.xsize - x0);
+        size_t group_xsize = DivCeil(xsize, group_size);
+        size_t group_ysize = DivCeil(ysize, group_size);
+        enc_state->streaming_mode = true;
+        enc_state->initialize_global_state = (i == 0);
+        enc_state->dc_group_index = dc_ix;
+        enc_state->histogram_idx =
+            std::vector<size_t>(group_xsize * group_ysize, 0);
+        std::vector<std::unique_ptr<BitWriter>> group_codes;
+        JXL_RETURN_IF_ERROR(ComputeEncodingData(
+            cparams, frame_info, metadata, frame_data, jpeg_data.get(), x0,
+            y0, xsize, ysize, cms, pool, frame_header, *enc_modular,
+            *enc_state, &group_codes, aux_out));
+      }
+      enc_state->jpeg_stats_mode = 0;
+      return true;
+    };
+
+    // Sweep A: DC histogram + coefficient zero counts. JPEG frames
+    // use only DCT8, so the used/customizable order masks are 1.
+    enc_state->jpeg_dc_counts.assign(2048, 0);
+    CoeffOrderZeroCounter zero_counter(cparams.speed_tier,
+                                       /*current_used_orders=*/1);
+    enc_state->jpeg_zero_counter = &zero_counter;
+    JXL_RETURN_IF_ERROR(run_stats_sweep(1));
+    enc_state->jpeg_zero_counter = nullptr;
+    enc_state->jpeg_dc_counts_valid = true;
+    enc_state->used_orders.assign(1, 0);
+    JXL_RETURN_IF_ERROR(zero_counter.Finalize(
+        enc_state->used_orders[0], /*prev_used_acs=*/0,
+        /*current_used_acs=*/1, /*current_used_orders=*/1,
+        &enc_state->shared.coeff_orders[0]));
+    enc_state->used_acs |= 1;
+
+    // Sweep B: token histograms + value statistics, tokenized with
+    // the final thresholds and orders.
+    JXL_RETURN_IF_ERROR(ResetJpegBandScan(frame_data, jpeg_data.get()));
+    const size_t num_contexts =
+        enc_state->shared.block_ctx_map.NumACContexts();
+    std::vector<Histogram> hist_builder(num_contexts);
+    std::vector<TokenValueStats> value_stats(num_contexts);
+    size_t total_tokens = 0;
+    enc_state->jpeg_hist_builder = &hist_builder;
+    enc_state->jpeg_value_stats = &value_stats;
+    enc_state->jpeg_total_tokens = &total_tokens;
+    JXL_RETURN_IF_ERROR(run_stats_sweep(2));
+    enc_state->jpeg_hist_builder = nullptr;
+    enc_state->jpeg_value_stats = nullptr;
+    enc_state->jpeg_total_tokens = nullptr;
+
+    // Build the AC entropy codes exactly as the one-shot transcode
+    // does (single histogram group, global clustering, optimized
+    // uint configs), stored for OutputAcGlobal.
+    HistogramParams hist_params(cparams.speed_tier, num_contexts);
+    hist_params.lz77_method = HistogramParams::LZ77Method::kNone;
+    if (cparams.decoding_speed_tier >= 1) {
+      hist_params.max_histograms = 6;
+    }
+    hist_params.streaming_storage = true;
+    JXL_ASSIGN_OR_RETURN(
+        size_t histo_cost,
+        BuildAndEncodeHistogramsFromBuilder(
+            memory_manager, hist_params, std::move(hist_builder),
+            value_stats, total_tokens, &enc_state->passes[0].codes, nullptr,
+            LayerType::Ac, aux_out));
+    (void)histo_cost;
+
+    JXL_RETURN_IF_ERROR(ResetJpegBandScan(frame_data, jpeg_data.get()));
+  }
   size_t current_band_dc_y = static_cast<size_t>(-1);
   for (size_t i = 0; i < dc_group_order.size(); ++i) {
     size_t dc_ix = dc_group_order[i];
@@ -2511,8 +2705,8 @@ JXL_NOINLINE Status EncodeFrameStreaming(
     enc_state->streaming_mode = true;
     enc_state->initialize_global_state = (i == 0);
     enc_state->dc_group_index = dc_ix;
-    enc_state->histogram_idx =
-        std::vector<size_t>(group_xsize * group_ysize, i);
+    enc_state->histogram_idx = std::vector<size_t>(
+        group_xsize * group_ysize, enc_state->jpeg_two_pass ? 0 : i);
     std::vector<std::unique_ptr<BitWriter>> group_codes;
     JXL_RETURN_IF_ERROR(ComputeEncodingData(
         cparams, frame_info, metadata, frame_data, jpeg_data.get(), x0, y0,

@@ -2303,6 +2303,7 @@ struct TranscodeOptions {
   int output_mode = 0;
   int group_order = 0;
   int buffering = -1;
+  int effort = -1;
   bool store_metadata = true;
   OutputSink sink = OutputSink::kProcessOutput;
   JxlMemoryManager* memory_manager = nullptr;
@@ -3402,6 +3403,43 @@ JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegBandStreamingMemoryTest) {
 // With band-streamed transcoding, entropy-data errors surface at
 // JxlEncoderProcessOutput instead of JxlEncoderAddJPEGFrame; the
 // one-shot fallback keeps the Add-time error.
+
+// Two-pass band-streamed transcoding matches the one-shot density:
+// streamed output is within 0.2% of the one-shot size on the photo
+// fixtures, with identical pixels and JPEG reconstruction. At slow
+// effort tiers (LZ77 histograms) the single-pass streaming path is
+// used instead and must still transcode correctly.
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegTwoPassDensityParityTest) {
+  const char* fixtures[] = {
+      "jxl/flower/flower.png.im_q85_420.jpg",
+      "jxl/flower/flower.png.im_q85_444.jpg",
+      "jxl/flower/flower.png.im_q85_420_R13B.jpg",
+      "jxl/flower/flower.png.im_q85_gray.jpg",
+  };
+  for (const char* fixture : fixtures) {
+    const std::vector<uint8_t> orig = jxl::test::ReadTestData(fixture);
+    TranscodeOptions opt_oneshot;
+    opt_oneshot.buffering = 0;
+    const std::vector<uint8_t> oneshot = TranscodeJPEG(orig, opt_oneshot);
+    ASSERT_FALSE(oneshot.empty()) << fixture;
+    TranscodeOptions opt_streamed;
+    opt_streamed.buffering = 2;
+    const std::vector<uint8_t> streamed = TranscodeJPEG(orig, opt_streamed);
+    ASSERT_FALSE(streamed.empty()) << fixture;
+    EXPECT_LE(streamed.size() * 1000, oneshot.size() * 1002) << fixture;
+    EXPECT_TRUE(SameDecodedPixels(oneshot, streamed)) << fixture;
+    ExpectJPEGReconstruction(streamed, orig);
+    // Slow effort tier: two-pass is disabled (LZ77 histograms), the
+    // single-pass streaming path still applies.
+    TranscodeOptions opt_slow = opt_streamed;
+    opt_slow.effort = 1;
+    const std::vector<uint8_t> slow = TranscodeJPEG(orig, opt_slow);
+    ASSERT_FALSE(slow.empty()) << fixture;
+    EXPECT_TRUE(SameDecodedPixels(oneshot, slow)) << fixture;
+    ExpectJPEGReconstruction(slow, orig);
+  }
+}
+
 JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegBandErrorTimingTest) {
   std::vector<uint8_t> orig =
       jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_420_R13B.jpg");
