@@ -1016,7 +1016,7 @@ Status ReadJpegMarkers(const uint8_t* data, const size_t len,
 // the original ReadJpeg.
 Status FinishJpegParse(const uint8_t* data, const size_t len,
                        JpegReadMode mode, JpegParserState* state,
-                       JPEGData* jpg) {
+                       JPEGData* jpg, bool skip_fixup = false) {
   if (!state->found_sof) {
     return JXL_FAILURE("Missing SOF marker.");
   }
@@ -1030,7 +1030,9 @@ Status FinishJpegParse(const uint8_t* data, const size_t len,
       jpg->tail_data =
           std::vector<uint8_t>(data + state->pos, data + len);
     }
-    JXL_RETURN_IF_ERROR(FixupIndexes(jpg));
+    if (!skip_fixup) {
+      JXL_RETURN_IF_ERROR(FixupIndexes(jpg));
+    }
     if (jpg->huffman_code.empty()) {
       // Section B.2.4.2: "If a table has never been defined for a particular
       // destination, then when this destination is specified in a scan header,
@@ -1079,6 +1081,17 @@ Status ReadJpegRest(const uint8_t* data, const size_t len,
       ReadJpegMarkers(data, len, JpegReadMode::kReadAll, state, jpg,
                       /*stop_after_first_sos_header=*/false));
   return FinishJpegParse(data, len, JpegReadMode::kReadAll, state, jpg);
+}
+
+Status JpegFixupIndexes(JPEGData* jpg) { return FixupIndexes(jpg); }
+
+Status FinishJpegBandParse(const uint8_t* data, size_t len,
+                           JpegParserState* state, JPEGData* jpg) {
+  JXL_RETURN_IF_ERROR(
+      ReadJpegMarkers(data, len, JpegReadMode::kReadAll, state, jpg,
+                      /*stop_after_first_sos_header=*/false));
+  return FinishJpegParse(data, len, JpegReadMode::kReadAll, state, jpg,
+                         /*skip_fixup=*/true);
 }
 
 Status ScanJpegMarkers(const uint8_t* data, size_t len, JpegPrePass* out) {

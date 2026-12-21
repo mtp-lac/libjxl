@@ -1112,6 +1112,33 @@ int main(int argc, char** argv) {
     }
     input_bytes = image_data.size();
     if (!jpegxl::tools::IsJPG(image_data)) args.lossless_jpeg = JXL_FALSE;
+    if (FROM_JXL_BOOL(args.lossless_jpeg) && args.buffering > 0) {
+      // Band-streamed transcoding requires a sequential JPEG; warn
+      // when an explicitly requested buffering mode will fall back to
+      // the one-shot transcode for a progressive input.
+      auto is_progressive_jpeg = [](const std::vector<uint8_t>& data) {
+        size_t pos = 2;
+        while (pos + 3 < data.size()) {
+          if (data[pos] != 0xff) return false;
+          const uint8_t marker = data[pos + 1];
+          if (marker == 0xc2) return true;
+          if (marker == 0xc0 || marker == 0xc1 || marker == 0xda ||
+              marker == 0xd9) {
+            return false;
+          }
+          const size_t seg_len =
+              (static_cast<size_t>(data[pos + 2]) << 8) | data[pos + 3];
+          if (seg_len < 2) return false;
+          pos += 2 + seg_len;
+        }
+        return false;
+      };
+      if (is_progressive_jpeg(image_data)) {
+        std::cerr << "Warning: progressive JPEG input cannot be "
+                     "transcoded with streaming; --buffering will be "
+                     "ignored for this frame.\n";
+      }
+    }
     ProcessFlags(codec, ppf, jpeg_bytes, &cmdline, &args, &params);
     if (!FROM_JXL_BOOL(args.lossless_jpeg)) {
       const double t0 = jxl::Now();

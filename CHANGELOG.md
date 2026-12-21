@@ -18,6 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output through a seekable output processor no longer retains a second
   copy of the compressed frame.
 
+- encoder: JPEG transcoding now honors `JXL_ENC_FRAME_SETTING_BUFFERING`.
+  Sequential, interleaved 1- or 3-component JPEGs are transcoded in
+  DC-group-row bands when buffering allows streaming, so peak memory no
+  longer grows with the image height; the decoded pixels and the
+  reconstructed JPEG are identical to the one-shot transcode. Other
+  JPEGs (e.g. progressive) and incompatible settings fall back to the
+  one-shot transcode with byte-identical output. With band-streamed
+  transcoding, entropy-data errors are reported by
+  `JxlEncoderProcessOutput` instead of `JxlEncoderAddJPEGFrame`.
+
 ### Fixed
 
 - encoder: with `JxlEncoderStoreJPEGMetadata`, the `jbrd` box now carries

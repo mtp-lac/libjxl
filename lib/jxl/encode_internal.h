@@ -34,6 +34,7 @@
 #include "lib/jxl/enc_fast_lossless.h"
 #include "lib/jxl/enc_params.h"
 #include "lib/jxl/image_metadata.h"
+#include "lib/jxl/jpeg/enc_jpeg_data_reader.h"
 #include "lib/jxl/jpeg/jpeg_data.h"
 #include "lib/jxl/memory_manager_internal.h"
 #include "lib/jxl/padded_bytes.h"
@@ -216,6 +217,42 @@ class JxlEncoderChunkedFrameAdapter {
   void SetCanStreamJpeg(bool can_stream) { can_stream_jpeg_ = can_stream; }
   bool CanStreamJpeg() const { return can_stream_jpeg_; }
 
+  // Band-streamed JPEG transcoding state. When set (gate-approved JPEG
+  // frames), the frame's entropy data is decoded in DC-group-row bands
+  // during encoding instead of at JxlEncoderAddJPEGFrame time: the
+  // adapter retains a copy of the JPEG input, the parser state after
+  // the header phase, and a scan decoder initialized for the single
+  // scan. Band coefficient buffers hold one DC-group row of blocks per
+  // component. The band methods are implemented in enc_frame.cc.
+  struct JpegBandSource {
+    std::vector<uint8_t> input;
+    jpeg::JpegParserState parser_state;
+    std::unique_ptr<jpeg::JpegScanDecoder> scan_decoder;
+    // Per-component band coefficient buffers and their first block row.
+    std::vector<std::vector<int16_t>> band_coeffs;
+    std::vector<size_t> band_y0;
+    std::vector<size_t> band_rows;
+    size_t band_dc_y = static_cast<size_t>(-1);
+    bool finished = false;
+    bool store_metadata = false;
+    std::vector<uint8_t> serialized_metadata;
+  };
+
+  void SetJpegBandSource(std::unique_ptr<JpegBandSource> band_source) {
+    jpeg_band_source_ = std::move(band_source);
+  }
+  bool HasJpegBandSource() const { return jpeg_band_source_ != nullptr; }
+  JpegBandSource* GetJpegBandSource() { return jpeg_band_source_.get(); }
+  // Serialized JPEG reconstruction data, filled by the band pipeline
+  // after the scan finishes (empty until then).
+  const std::vector<uint8_t>& SerializedJpegMetadata() const {
+    return jpeg_band_source_->serialized_metadata;
+  }
+  bool JpegMetadataPending() const {
+    return jpeg_band_source_ != nullptr && jpeg_band_source_->store_metadata &&
+           !jpeg_band_source_->finished;
+  }
+
   // NB: after TakeJPEGData it will return false!
   bool IsJPEG() const { return jpeg_data_ != nullptr; }
 
@@ -315,6 +352,7 @@ class JxlEncoderChunkedFrameAdapter {
   bool has_input_source_ = false;
   std::unique_ptr<jpeg::JPEGData> jpeg_data_;
   bool can_stream_jpeg_ = false;
+  std::unique_ptr<JpegBandSource> jpeg_band_source_;
   struct Channel {
     const uint8_t* buffer_ = nullptr;
     size_t buffer_size_;
@@ -684,6 +722,10 @@ struct JxlEncoder {
   // frame or box, such as signature, basic info, ICC profile or jpeg
   // reconstruction box.
   bool wrote_bytes;
+  // Whether the first regular (non-fast-lossless) frame has been
+  // processed; mirrors the first_frame notion of the header block in
+  // ProcessOneEnqueuedInput.
+  bool first_frame_done_ = false;
 
   bool frames_closed;
   bool boxes_closed;
