@@ -74,6 +74,22 @@ struct PassesEncoderState {
   // jpeg_dc_counts_valid.
   std::vector<uint32_t> jpeg_dc_counts;
   bool jpeg_dc_counts_valid = false;
+  // Whole-frame chroma-from-luma tile maps cached across the
+  // statistics/encode sweeps of band-streamed JPEG transcoding
+  // (the CfL search is tile-local and deterministic, so recomputing
+  // it per sweep is wasted work). Sized
+  // jpeg_cfl_tiles_x * jpeg_cfl_tiles_y when populated.
+  std::vector<int8_t> jpeg_cfl_ytox;
+  std::vector<int8_t> jpeg_cfl_ytob;
+  size_t jpeg_cfl_tiles_x = 0;
+  size_t jpeg_cfl_tiles_y = 0;
+  // Per-DC-group flags: the cached tiles for that group have been
+  // computed (the cache is populated patch by patch during the
+  // first sweep, so a group may only copy after its own store).
+  std::vector<char> jpeg_cfl_done;
+  // num_groups of the currently allocated coeffs ACImages, for
+  // allocation reuse across patches/sweeps (0 = none allocated).
+  size_t jpeg_coeffs_num_groups = 0;
 
   // Per-pass DCT coefficients for the image. One row per group.
   std::vector<std::unique_ptr<ACImage>> coeffs;

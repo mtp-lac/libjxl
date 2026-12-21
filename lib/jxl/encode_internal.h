@@ -231,11 +231,18 @@ class JxlEncoderChunkedFrameAdapter {
     // Byte offset of the scan data, for restarting the scan decoder
     // between statistics sweeps.
     size_t scan_start_pos = 0;
-    // Per-component band coefficient buffers and their first block row.
-    std::vector<std::vector<int16_t>> band_coeffs;
-    std::vector<size_t> band_y0;
-    std::vector<size_t> band_rows;
-    size_t band_dc_y = static_cast<size_t>(-1);
+    // Per-component band coefficient buffers and their first block
+    // row, double-buffered so the next band can decode while the
+    // current one is encoded.
+    struct BandBuffers {
+      std::vector<std::vector<int16_t>> coeffs;
+      std::vector<size_t> y0;
+      std::vector<size_t> rows;
+      size_t dc_y = static_cast<size_t>(-1);
+    };
+    BandBuffers bands[2];
+    // Slot the encoder currently reads (set by the band pipeline).
+    size_t active_band = 0;
     bool finished = false;
     bool store_metadata = false;
     std::vector<uint8_t> serialized_metadata;

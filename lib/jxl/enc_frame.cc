@@ -15,6 +15,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <memory>
 #include <numeric>
 #include <utility>
@@ -873,50 +876,53 @@ struct FullFrameJpegAccessor : public JpegCoeffAccessor {
 
 // Band-backed accessor: reads the DC-group-row band currently held by
 // the frame adapter's band source.
+using BandBuffers =
+    JxlEncoderChunkedFrameAdapter::JpegBandSource::BandBuffers;
+
 struct BandJpegAccessor : public JpegCoeffAccessor {
   BandJpegAccessor(const jpeg::JPEGData& jpeg_data,
                    const std::array<int, 3>& jpeg_c_map,
-                   const JxlEncoderChunkedFrameAdapter::JpegBandSource& band)
-      : jpeg_data(jpeg_data), jpeg_c_map(jpeg_c_map), band(band) {}
+                   const BandBuffers& buffers)
+      : jpeg_data(jpeg_data), jpeg_c_map(jpeg_c_map), buffers(buffers) {}
   const int16_t* BlockRow(size_t channel, size_t comp_block_y) const override {
     const int comp_idx = jpeg_c_map[channel];
     const jpeg::JPEGComponent& comp = jpeg_data.components[comp_idx];
-    const size_t local_y = comp_block_y - band.band_y0[comp_idx];
-    JXL_DASSERT(local_y < band.band_rows[comp_idx]);
-    return band.band_coeffs[comp_idx].data() +
+    const size_t local_y = comp_block_y - buffers.y0[comp_idx];
+    JXL_DASSERT(local_y < buffers.rows[comp_idx]);
+    return buffers.coeffs[comp_idx].data() +
            comp.width_in_blocks * kDCTBlockSize * local_y;
   }
   const jpeg::JPEGData& jpeg_data;
   const std::array<int, 3>& jpeg_c_map;
-  const JxlEncoderChunkedFrameAdapter::JpegBandSource& band;
+  const BandBuffers& buffers;
 };
 
 struct BandBlockSink : public jpeg::JpegBlockSink {
-  BandBlockSink(const jpeg::JPEGData& jpeg_data,
-                JxlEncoderChunkedFrameAdapter::JpegBandSource* band)
-      : jpeg_data(jpeg_data), band(band) {}
+  BandBlockSink(const jpeg::JPEGData& jpeg_data, BandBuffers* buffers)
+      : jpeg_data(jpeg_data), buffers(buffers) {}
   jpeg::coeff_t* GetBlock(int comp_idx, int block_x, int block_y) override {
     const jpeg::JPEGComponent& comp = jpeg_data.components[comp_idx];
     const size_t local_y =
-        static_cast<size_t>(block_y) - band->band_y0[comp_idx];
-    JXL_DASSERT(local_y < band->band_rows[comp_idx]);
-    return band->band_coeffs[comp_idx].data() +
+        static_cast<size_t>(block_y) - buffers->y0[comp_idx];
+    JXL_DASSERT(local_y < buffers->rows[comp_idx]);
+    return buffers->coeffs[comp_idx].data() +
            (local_y * comp.width_in_blocks + static_cast<size_t>(block_x)) *
                kDCTBlockSize;
   }
   const jpeg::JPEGData& jpeg_data;
-  JxlEncoderChunkedFrameAdapter::JpegBandSource* band;
+  BandBuffers* buffers;
 };
 
-// Decodes the MCU rows covering DC-group row dc_y into the band
-// buffers, replacing the previous band. group_dim is the frame's group
+// Decodes the MCU rows covering DC-group row dc_y into band buffer
+// slot `slot`. Bands must be decoded in increasing dc_y order (the
+// scan decoder is sequential). group_dim is the frame's group
 // dimension in pixels; one DC group spans group_dim luma block rows.
-Status DecodeJpegBand(JxlEncoderChunkedFrameAdapter& frame_data,
-                      const jpeg::JPEGData& jpeg_data, size_t dc_y,
-                      size_t group_dim) {
+Status DecodeJpegBandInto(JxlEncoderChunkedFrameAdapter& frame_data,
+                          const jpeg::JPEGData& jpeg_data, size_t dc_y,
+                          size_t group_dim, size_t slot) {
   auto* band = frame_data.GetJpegBandSource();
   JXL_ENSURE(band != nullptr && band->scan_decoder != nullptr);
-  if (band->band_dc_y == dc_y) return true;
+  BandBuffers* buffers = &band->bands[slot];
   int max_v_samp = 1;
   for (const auto& comp : jpeg_data.components) {
     max_v_samp = std::max(max_v_samp, comp.v_samp_factor);
@@ -931,23 +937,96 @@ Status DecodeJpegBand(JxlEncoderChunkedFrameAdapter& frame_data,
   const int rows_to_decode = target_mcu_row - decoder->mcu_row();
   JXL_ENSURE(rows_to_decode >= 0);
   const size_t num_comps = jpeg_data.components.size();
-  band->band_coeffs.assign(num_comps, {});
-  band->band_y0.assign(num_comps, 0);
-  band->band_rows.assign(num_comps, 0);
+  buffers->coeffs.assign(num_comps, {});
+  buffers->y0.assign(num_comps, 0);
+  buffers->rows.assign(num_comps, 0);
   for (size_t c = 0; c < num_comps; ++c) {
     const jpeg::JPEGComponent& comp = jpeg_data.components[c];
     const size_t rows =
         static_cast<size_t>(rows_to_decode) * comp.v_samp_factor;
-    band->band_y0[c] = dc_y * band_luma_rows * comp.v_samp_factor /
-                       static_cast<size_t>(max_v_samp);
-    band->band_rows[c] = rows;
-    band->band_coeffs[c].assign(
+    buffers->y0[c] = dc_y * band_luma_rows * comp.v_samp_factor /
+                      static_cast<size_t>(max_v_samp);
+    buffers->rows[c] = rows;
+    buffers->coeffs[c].assign(
         static_cast<size_t>(comp.width_in_blocks) * rows * kDCTBlockSize, 0);
   }
-  BandBlockSink sink(jpeg_data, band);
+  BandBlockSink sink(jpeg_data, buffers);
   JXL_RETURN_IF_ERROR(decoder->DecodeMcuRows(rows_to_decode, &sink));
-  band->band_dc_y = dc_y;
+  buffers->dc_y = dc_y;
   return true;
+}
+
+// Runs process_band(dc_y) for every DC-group row in order while a
+// producer thread decodes the next band into the alternate buffer
+// slot, overlapping the serial entropy decode with the (parallel)
+// patch computation. process_band runs on the calling thread with
+// band->active_band set to the band's slot. A decode error surfaces
+// when its band is reached, exactly as with inline decoding.
+template <typename ProcessBand>
+Status RunBandPipeline(JxlEncoderChunkedFrameAdapter& frame_data,
+                       const jpeg::JPEGData& jpeg_data, size_t group_dim,
+                       size_t num_bands, ProcessBand&& process_band) {
+  auto* band = frame_data.GetJpegBandSource();
+  JXL_ENSURE(band != nullptr);
+  struct State {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int slot_ready[2] = {0, 0};
+    Status slot_status[2] = {true, true};
+    bool abort = false;
+  };
+  State state;
+  std::thread producer([&]() {
+    for (size_t b = 0; b < num_bands; ++b) {
+      const size_t slot = b % 2;
+      {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        state.cv.wait(lock, [&] {
+          return state.slot_ready[slot] == 0 || state.abort;
+        });
+        if (state.abort) return;
+      }
+      Status st =
+          DecodeJpegBandInto(frame_data, jpeg_data, b, group_dim, slot);
+      {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.slot_status[slot] = st;
+        state.slot_ready[slot] = 1;
+      }
+      state.cv.notify_all();
+      if (!st) return;
+    }
+  });
+  Status result = true;
+  for (size_t b = 0; b < num_bands; ++b) {
+    const size_t slot = b % 2;
+    Status decode_status = true;
+    {
+      std::unique_lock<std::mutex> lock(state.mutex);
+      state.cv.wait(lock, [&] { return state.slot_ready[slot] == 1; });
+      decode_status = state.slot_status[slot];
+    }
+    if (!decode_status) {
+      result = decode_status;
+      break;
+    }
+    band->active_band = slot;
+    result = process_band(b);
+    {
+      std::lock_guard<std::mutex> lock(state.mutex);
+      state.slot_ready[slot] = 0;
+      if (!result) state.abort = true;
+    }
+    state.cv.notify_all();
+    if (!result) break;
+  }
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.abort = true;
+  }
+  state.cv.notify_all();
+  producer.join();
+  return result;
 }
 
 // Finishes band decoding after the last band: scan-end checks, the
@@ -972,7 +1051,9 @@ Status FinishJpegBand(JxlEncoderChunkedFrameAdapter& frame_data,
   }
   band->finished = true;
   std::vector<uint8_t>().swap(band->input);
-  band->band_coeffs.clear();
+  for (auto& buffers : band->bands) {
+    buffers.coeffs.clear();
+  }
   return true;
 }
 
@@ -1003,7 +1084,9 @@ Status ResetJpegBandScan(JxlEncoderChunkedFrameAdapter& frame_data,
       band->parser_state.dc_huff_lut, band->parser_state.ac_huff_lut,
       band->parser_state.scan_progression,
       band->parser_state.is_progressive, jpeg_data));
-  band->band_dc_y = static_cast<size_t>(-1);
+  for (auto& buffers : band->bands) {
+    buffers.dc_y = static_cast<size_t>(-1);
+  }
   return true;
 }
 
@@ -1231,16 +1314,23 @@ Status ConvertJpegPatch(const jpeg::JPEGData& jpeg_data,
   JXL_ENSURE(tile_x0 * kColorTileDimInBlocks == patch_bx0);
   JXL_ENSURE(tile_y0 * kColorTileDimInBlocks == patch_by0);
 
-  // no-op chroma from luma
-  JXL_ASSIGN_OR_RETURN(shared.cmap, ColorCorrelationMap::Create(
-                                        memory_manager, xsize, ysize, false));
+  // no-op chroma from luma (reused across patches/sweeps when the
+  // tile dimensions match; the maps are rewritten below)
+  if (shared.cmap.ytox_map.xsize() != DivCeil(xsize, kColorTileDim) ||
+      shared.cmap.ytox_map.ysize() != DivCeil(ysize, kColorTileDim)) {
+    JXL_ASSIGN_OR_RETURN(shared.cmap, ColorCorrelationMap::Create(
+                                          memory_manager, xsize, ysize, false));
+  }
   shared.ac_strategy.FillDCT8();
   FillImage(static_cast<uint8_t>(0), &shared.epf_sharpness);
   // Per-block dequant scaling should be 1.
   FillImage(static_cast<int32_t>(shared.quantizer.InvGlobalScale()),
             &shared.raw_quant_field);
 
-  enc_state->coeffs.clear();
+  if (enc_state->jpeg_coeffs_num_groups != frame_dim.num_groups) {
+    enc_state->coeffs.clear();
+    enc_state->jpeg_coeffs_num_groups = frame_dim.num_groups;
+  }
   while (enc_state->coeffs.size() < enc_state->passes.size()) {
     JXL_ASSIGN_OR_RETURN(
         std::unique_ptr<ACImageT<int32_t>> coeffs,
@@ -1249,8 +1339,31 @@ Status ConvertJpegPatch(const jpeg::JPEGData& jpeg_data,
     enc_state->coeffs.emplace_back(std::move(coeffs));
   }
 
-  // Compute chroma-from-luma for AC (doesn't seem to be useful for DC)
-  if (globals.use_cfl) {
+  // Compute chroma-from-luma for AC (doesn't seem to be useful for DC).
+  // In streaming mode the tile maps are cached across sweeps: the
+  // search is tile-local and deterministic over the band
+  // coefficients, so later sweeps copy the cached tiles instead of
+  // repeating the search.
+  const bool cfl_cache_active =
+      enc_state->streaming_mode && globals.use_cfl;
+  const bool cfl_cached =
+      cfl_cache_active &&
+      enc_state->dc_group_index < enc_state->jpeg_cfl_done.size() &&
+      enc_state->jpeg_cfl_done[enc_state->dc_group_index];
+  if (cfl_cached) {
+    const size_t tiles_x = enc_state->jpeg_cfl_tiles_x;
+    for (size_t c : {0, 2}) {
+      ImageSB* map = (c == 0 ? &shared.cmap.ytox_map : &shared.cmap.ytob_map);
+      const std::vector<int8_t>& cache =
+          (c == 0 ? enc_state->jpeg_cfl_ytox : enc_state->jpeg_cfl_ytob);
+      for (size_t ty = 0; ty < map->ysize(); ++ty) {
+        int8_t* row_out = map->Row(ty);
+        const int8_t* row_in =
+            &cache[(tile_y0 + ty) * tiles_x + tile_x0];
+        memcpy(row_out, row_in, map->xsize() * sizeof(int8_t));
+      }
+    }
+  } else if (globals.use_cfl) {
     for (size_t c : {0, 2}) {
       ImageSB* map = (c == 0 ? &shared.cmap.ytox_map : &shared.cmap.ytob_map);
       const float kScale = kDefaultColorFactor;
@@ -1332,10 +1445,46 @@ Status ConvertJpegPatch(const jpeg::JPEGData& jpeg_data,
     }
   }
 
-  JXL_ASSIGN_OR_RETURN(
-      Image3F dc, Image3F::Create(memory_manager, xsize_blocks, ysize_blocks));
+  if (cfl_cache_active && !cfl_cached) {
+    if (enc_state->jpeg_cfl_tiles_x == 0) {
+      enc_state->jpeg_cfl_tiles_x =
+          DivCeil(full_frame_dim.xsize_padded, kColorTileDim);
+      enc_state->jpeg_cfl_tiles_y =
+          DivCeil(full_frame_dim.ysize_padded, kColorTileDim);
+      enc_state->jpeg_cfl_ytox.assign(
+          enc_state->jpeg_cfl_tiles_x * enc_state->jpeg_cfl_tiles_y, 0);
+      enc_state->jpeg_cfl_ytob.assign(
+          enc_state->jpeg_cfl_tiles_x * enc_state->jpeg_cfl_tiles_y, 0);
+      enc_state->jpeg_cfl_done.assign(full_frame_dim.num_dc_groups, 0);
+    }
+    enc_state->jpeg_cfl_done[enc_state->dc_group_index] = 1;
+    const size_t tiles_x = enc_state->jpeg_cfl_tiles_x;
+    for (size_t c : {0, 2}) {
+      const ImageSB& map =
+          (c == 0 ? shared.cmap.ytox_map : shared.cmap.ytob_map);
+      std::vector<int8_t>& cache =
+          (c == 0 ? enc_state->jpeg_cfl_ytox : enc_state->jpeg_cfl_ytob);
+      for (size_t ty = 0; ty < map.ysize(); ++ty) {
+        const int8_t* row_in = map.ConstRow(ty);
+        int8_t* row_out = &cache[(tile_y0 + ty) * tiles_x + tile_x0];
+        memcpy(row_out, row_in, map.xsize() * sizeof(int8_t));
+      }
+    }
+  }
+
+  // Statistics sweep 1 only needs the AC coefficients (zero
+  // counting); the DC image and modular DC/AC-metadata stream data
+  // are skipped. Sweep 2 additionally needs quant_dc (filled by
+  // AddVarDCTDC) for tokenization contexts, but not AC metadata.
+  const bool stats_mode1 = enc_state->jpeg_stats_mode == 1;
+  const bool stats_only = enc_state->jpeg_stats_mode != 0;
+  Image3F dc;
+  if (!stats_mode1) {
+    JXL_ASSIGN_OR_RETURN(dc, Image3F::Create(memory_manager, xsize_blocks,
+                                             ysize_blocks));
+  }
   if (!frame_header.chroma_subsampling.Is444()) {
-    ZeroFillImage(&dc);
+    if (!stats_mode1) ZeroFillImage(&dc);
     for (auto& coeff : enc_state->coeffs) {
       coeff->ZeroFill();
     }
@@ -1345,7 +1494,7 @@ Status ConvertJpegPatch(const jpeg::JPEGData& jpeg_data,
       for (auto& coeff : enc_state->coeffs) {
         coeff->ZeroFillPlane(c);
       }
-      ZeroFillImage(&dc.Plane(c));
+      if (!stats_mode1) ZeroFillImage(&dc.Plane(c));
     }
   }
 
@@ -1370,7 +1519,8 @@ Status ConvertJpegPatch(const jpeg::JPEGData& jpeg_data,
         const int16_t* JXL_RESTRICT inputjpeg =
             accessor.BlockRow(c, by_g >> vshift);
         const int16_t* JXL_RESTRICT inputjpegY = accessor.BlockRow(1, by_g);
-        float* JXL_RESTRICT fdc = dc.PlaneRow(c, by >> vshift);
+        float* JXL_RESTRICT fdc =
+            stats_mode1 ? nullptr : dc.PlaneRow(c, by >> vshift);
         const int8_t* JXL_RESTRICT cm =
             map.ConstRow(by_g / kColorTileDimInBlocks - tile_y0);
         for (size_t bx = gx * kGroupDimInBlocks;
@@ -1384,7 +1534,9 @@ Status ConvertJpegPatch(const jpeg::JPEGData& jpeg_data,
           } else {
             idc = inputjpeg[base] + 1024 / globals.qt_dc[c];
           }
-          fdc[bx >> hshift] = idc * globals.dcquantization_r[c];
+          if (fdc != nullptr) {
+            fdc[bx >> hshift] = idc * globals.dcquantization_r[c];
+          }
           if (c == 1 || !enc_state->cparams.force_cfl_jpeg_recompression ||
               !frame_header.chroma_subsampling.Is444()) {
             for (size_t y = 0; y < 8; y++) {
@@ -1443,13 +1595,17 @@ Status ConvertJpegPatch(const jpeg::JPEGData& jpeg_data,
                                                  modular_group_index,
                                                  /*nl_dc=*/false, enc_state,
                                                  /*jpeg_transcode=*/true));
-    JXL_RETURN_IF_ERROR(enc_modular->AddACMetadata(
-        r, modular_group_index, /*jpeg_transcode=*/true, enc_state));
+    if (!stats_only) {
+      JXL_RETURN_IF_ERROR(enc_modular->AddACMetadata(
+          r, modular_group_index, /*jpeg_transcode=*/true, enc_state));
+    }
     return true;
   };
-  JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, shared.frame_dim.num_dc_groups,
-                                ThreadPool::NoInit, compute_dc_coeffs,
-                                "Compute DC coeffs"));
+  if (!stats_mode1) {
+    JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, shared.frame_dim.num_dc_groups,
+                                  ThreadPool::NoInit, compute_dc_coeffs,
+                                  "Compute DC coeffs"));
+  }
 
   return true;
 }
@@ -1880,31 +2036,51 @@ Status ComputeEncodingData(
 
   shared.image_features.patches.SetShared(&shared.reference_frames);
   const FrameDimensions& frame_dim = shared.frame_dim;
-  JXL_ASSIGN_OR_RETURN(
-      shared.ac_strategy,
-      AcStrategyImage::Create(memory_manager, frame_dim.xsize_blocks,
-                              frame_dim.ysize_blocks));
-  JXL_ASSIGN_OR_RETURN(shared.raw_quant_field,
-                       ImageI::Create(memory_manager, frame_dim.xsize_blocks,
-                                      frame_dim.ysize_blocks));
-  JXL_ASSIGN_OR_RETURN(shared.epf_sharpness,
-                       ImageB::Create(memory_manager, frame_dim.xsize_blocks,
-                                      frame_dim.ysize_blocks));
-  JXL_ASSIGN_OR_RETURN(
-      shared.cmap, ColorCorrelationMap::Create(memory_manager, frame_dim.xsize,
-                                               frame_dim.ysize));
+  // Reuse the shared per-patch images when their dimensions already
+  // match (streaming patches mostly share dimensions; every image
+  // is fully rewritten by the patch computation below).
+  if (shared.ac_strategy.xsize() != frame_dim.xsize_blocks ||
+      shared.ac_strategy.ysize() != frame_dim.ysize_blocks) {
+    JXL_ASSIGN_OR_RETURN(
+        shared.ac_strategy,
+        AcStrategyImage::Create(memory_manager, frame_dim.xsize_blocks,
+                                frame_dim.ysize_blocks));
+  }
+  if (shared.raw_quant_field.xsize() != frame_dim.xsize_blocks ||
+      shared.raw_quant_field.ysize() != frame_dim.ysize_blocks) {
+    JXL_ASSIGN_OR_RETURN(shared.raw_quant_field,
+                         ImageI::Create(memory_manager, frame_dim.xsize_blocks,
+                                        frame_dim.ysize_blocks));
+  }
+  if (shared.epf_sharpness.xsize() != frame_dim.xsize_blocks ||
+      shared.epf_sharpness.ysize() != frame_dim.ysize_blocks) {
+    JXL_ASSIGN_OR_RETURN(shared.epf_sharpness,
+                         ImageB::Create(memory_manager, frame_dim.xsize_blocks,
+                                        frame_dim.ysize_blocks));
+  }
+  if (!jpeg_data) {
+    JXL_ASSIGN_OR_RETURN(
+        shared.cmap, ColorCorrelationMap::Create(memory_manager, frame_dim.xsize,
+                                                 frame_dim.ysize));
+  }
   shared.coeff_order_size = kCoeffOrderMaxSize;
   if (frame_header.encoding == FrameEncoding::kVarDCT) {
     shared.coeff_orders.resize(frame_header.passes.num_passes *
                                kCoeffOrderMaxSize);
   }
 
-  JXL_ASSIGN_OR_RETURN(shared.quant_dc,
-                       ImageB::Create(memory_manager, frame_dim.xsize_blocks,
-                                      frame_dim.ysize_blocks));
-  JXL_ASSIGN_OR_RETURN(shared.dc_storage,
-                       Image3F::Create(memory_manager, frame_dim.xsize_blocks,
-                                       frame_dim.ysize_blocks));
+  if (shared.quant_dc.xsize() != frame_dim.xsize_blocks ||
+      shared.quant_dc.ysize() != frame_dim.ysize_blocks) {
+    JXL_ASSIGN_OR_RETURN(shared.quant_dc,
+                         ImageB::Create(memory_manager, frame_dim.xsize_blocks,
+                                        frame_dim.ysize_blocks));
+  }
+  if (shared.dc_storage.xsize() != frame_dim.xsize_blocks ||
+      shared.dc_storage.ysize() != frame_dim.ysize_blocks) {
+    JXL_ASSIGN_OR_RETURN(shared.dc_storage,
+                         Image3F::Create(memory_manager, frame_dim.xsize_blocks,
+                                         frame_dim.ysize_blocks));
+  }
   shared.dc = &shared.dc_storage;
 
   const size_t num_extra_channels = metadata->m.num_extra_channels;
@@ -1924,11 +2100,18 @@ Status ComputeEncodingData(
   JXL_ENSURE(patch_rect.IsInside(frame_rect));
 
   // Allocating a large enough image avoids a copy when padding.
-  JXL_ASSIGN_OR_RETURN(
-      Image3F color,
-      Image3F::Create(memory_manager, RoundUpToBlockDim(patch_rect.xsize()),
-                      RoundUpToBlockDim(patch_rect.ysize())));
-  JXL_RETURN_IF_ERROR(color.ShrinkTo(patch_rect.xsize(), patch_rect.ysize()));
+  // JPEG transcoding never reads the color image (coefficients come
+  // from the JPEG data); skip its allocation when there are no
+  // extra channels to process alongside.
+  const bool need_color = !jpeg_data || num_extra_channels > 0;
+  Image3F color;
+  if (need_color) {
+    JXL_ASSIGN_OR_RETURN(
+        color, Image3F::Create(memory_manager,
+                               RoundUpToBlockDim(patch_rect.xsize()),
+                               RoundUpToBlockDim(patch_rect.ysize())));
+    JXL_RETURN_IF_ERROR(color.ShrinkTo(patch_rect.xsize(), patch_rect.ysize()));
+  }
   std::vector<ImageF> extra_channels(num_extra_channels);
   for (auto& extra_channel : extra_channels) {
     JXL_ASSIGN_OR_RETURN(
@@ -2028,10 +2211,11 @@ Status ComputeEncodingData(
           frame_header.color_transform, jpeg_data->components.size() == 1);
       if (frame_data.HasJpegBandSource()) {
         const auto* band = frame_data.GetJpegBandSource();
+        const BandBuffers& buffers = band->bands[band->active_band];
         const int luma_comp = jpeg_c_map[1];
-        const size_t histo_y0 = band->band_y0[luma_comp];
-        const size_t histo_y1 = histo_y0 + band->band_rows[luma_comp];
-        BandJpegAccessor accessor(*jpeg_data, jpeg_c_map, *band);
+        const size_t histo_y0 = buffers.y0[luma_comp];
+        const size_t histo_y1 = histo_y0 + buffers.rows[luma_comp];
+        BandJpegAccessor accessor(*jpeg_data, jpeg_c_map, buffers);
         JXL_RETURN_IF_ERROR(ComputeJPEGTranscodingData(
             *jpeg_data, accessor, JpegDcThresholdMode::kFirstBandHistogram,
             histo_y0, histo_y1, frame_header, x0, y0, pool, &enc_modular,
@@ -2076,14 +2260,51 @@ Status ComputeEncodingData(
           TokenizeAllCoefficients(frame_header, pool, &enc_state));
       if (enc_state.jpeg_stats_mode == 2) {
         // Statistics sweep: accumulate token histograms and value
-        // statistics for the global entropy codes.
+        // statistics for the global entropy codes. Accumulation is
+        // per group into thread-local builders (counts merge
+        // additively), matching the serial result exactly.
         JXL_ENSURE(enc_state.jpeg_hist_builder != nullptr);
         HistogramParams hist_params(enc_state.cparams.speed_tier,
                                     shared.block_ctx_map.NumACContexts());
-        for (const auto& group_tokens : enc_state.passes[0].ac_tokens) {
-          JXL_RETURN_IF_ERROR(AccumulateTokenHistograms(
-              hist_params, group_tokens, enc_state.jpeg_hist_builder,
-              enc_state.jpeg_value_stats, enc_state.jpeg_total_tokens));
+        const auto& all_tokens = enc_state.passes[0].ac_tokens;
+        const size_t num_contexts = enc_state.jpeg_hist_builder->size();
+        struct ThreadAccum {
+          std::vector<Histogram> builder;
+          std::vector<TokenValueStats> value_stats;
+          size_t total = 0;
+        };
+        std::vector<ThreadAccum> per_thread;
+        auto accum_init = [&](const size_t num_threads) -> Status {
+          per_thread.resize(num_threads);
+          for (auto& t : per_thread) {
+            t.builder.assign(num_contexts, Histogram());
+            t.value_stats.assign(num_contexts, TokenValueStats());
+          }
+          return true;
+        };
+        auto accum_group = [&](const uint32_t group_index,
+                               const size_t thread) -> Status {
+          ThreadAccum& t = per_thread[thread];
+          return AccumulateTokenHistograms(hist_params,
+                                           all_tokens[group_index],
+                                           &t.builder, &t.value_stats,
+                                           &t.total);
+        };
+        JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, all_tokens.size(), accum_init,
+                                      accum_group,
+                                      "AccumulateTokenHistograms"));
+        for (auto& t : per_thread) {
+          for (size_t ctx = 0; ctx < num_contexts; ++ctx) {
+            (*enc_state.jpeg_hist_builder)[ctx].AddHistogram(t.builder[ctx]);
+            for (const auto& [value, count] : t.value_stats[ctx].values) {
+              (*enc_state.jpeg_value_stats)[ctx].values[value] += count;
+            }
+            for (const auto& [value, count] :
+                 t.value_stats[ctx].lz77_values) {
+              (*enc_state.jpeg_value_stats)[ctx].lz77_values[value] += count;
+            }
+          }
+          *enc_state.jpeg_total_tokens += t.total;
         }
       }
     }
@@ -2578,54 +2799,57 @@ JXL_NOINLINE Status EncodeFrameStreaming(
     const int32_t qt_dc1 =
         jpeg_data->quant[luma.quant_idx].values[0];
 
+    const size_t num_bands = dc_group_order.size() / dc_group_xsize;
     auto run_stats_sweep = [&](int stats_mode) -> Status {
       enc_state->jpeg_stats_mode = stats_mode;
-      size_t sweep_band_dc_y = static_cast<size_t>(-1);
-      for (size_t i = 0; i < dc_group_order.size(); ++i) {
-        size_t dc_ix = dc_group_order[i];
-        size_t dc_y = dc_ix / dc_group_xsize;
-        size_t dc_x = dc_ix % dc_group_xsize;
-        if (dc_y != sweep_band_dc_y) {
-          JXL_RETURN_IF_ERROR(
-              DecodeJpegBand(frame_data, *jpeg_data, dc_y, group_dim));
-          sweep_band_dc_y = dc_y;
-          if (stats_mode == 1) {
-            // Accumulate the whole-image luma DC histogram from
-            // this band (same adjustment as the one-shot globals).
-            const int16_t* coeffs = band->band_coeffs[luma_comp].data();
-            const size_t width = luma.width_in_blocks;
-            for (size_t by = 0; by < band->band_rows[luma_comp]; ++by) {
-              const int16_t* row = coeffs + by * width * kDCTBlockSize;
-              for (size_t bx = 0; bx < width; ++bx) {
-                int idc = row[bx * kDCTBlockSize];
-                if (!dc_zero) {
-                  idc += 1024 / qt_dc1;
-                }
-                enc_state->jpeg_dc_counts[std::min<uint32_t>(
-                    static_cast<uint32_t>(idc + 1024), 2047)]++;
+      auto process_sweep_band = [&](size_t dc_y) -> Status {
+        if (stats_mode == 1) {
+          // Accumulate the whole-image luma DC histogram from this
+          // band (same adjustment as the one-shot globals).
+          const BandBuffers& buffers = band->bands[band->active_band];
+          const int16_t* coeffs = buffers.coeffs[luma_comp].data();
+          const size_t width = luma.width_in_blocks;
+          for (size_t by = 0; by < buffers.rows[luma_comp]; ++by) {
+            const int16_t* row = coeffs + by * width * kDCTBlockSize;
+            for (size_t bx = 0; bx < width; ++bx) {
+              int idc = row[bx * kDCTBlockSize];
+              if (!dc_zero) {
+                idc += 1024 / qt_dc1;
               }
+              enc_state->jpeg_dc_counts[std::min<uint32_t>(
+                  static_cast<uint32_t>(idc + 1024), 2047)]++;
             }
           }
         }
-        size_t y0 = dc_y * dc_group_size;
-        size_t x0 = dc_x * dc_group_size;
-        size_t ysize = std::min<size_t>(dc_group_size, frame_data.ysize - y0);
-        size_t xsize = std::min<size_t>(dc_group_size, frame_data.xsize - x0);
-        size_t group_xsize = DivCeil(xsize, group_size);
-        size_t group_ysize = DivCeil(ysize, group_size);
-        enc_state->streaming_mode = true;
-        enc_state->initialize_global_state = (i == 0);
-        enc_state->dc_group_index = dc_ix;
-        enc_state->histogram_idx =
-            std::vector<size_t>(group_xsize * group_ysize, 0);
-        std::vector<std::unique_ptr<BitWriter>> group_codes;
-        JXL_RETURN_IF_ERROR(ComputeEncodingData(
-            cparams, frame_info, metadata, frame_data, jpeg_data.get(), x0,
-            y0, xsize, ysize, cms, pool, frame_header, *enc_modular,
-            *enc_state, &group_codes, aux_out));
-      }
+        const size_t i_begin = dc_y * dc_group_xsize;
+        const size_t i_end =
+            std::min(i_begin + dc_group_xsize, dc_group_order.size());
+        for (size_t i = i_begin; i < i_end; ++i) {
+          size_t dc_ix = dc_group_order[i];
+          size_t dc_x = dc_ix % dc_group_xsize;
+          size_t y0 = dc_y * dc_group_size;
+          size_t x0 = dc_x * dc_group_size;
+          size_t ysize = std::min<size_t>(dc_group_size, frame_data.ysize - y0);
+          size_t xsize = std::min<size_t>(dc_group_size, frame_data.xsize - x0);
+          size_t group_xsize = DivCeil(xsize, group_size);
+          size_t group_ysize = DivCeil(ysize, group_size);
+          enc_state->streaming_mode = true;
+          enc_state->initialize_global_state = (i == 0);
+          enc_state->dc_group_index = dc_ix;
+          enc_state->histogram_idx =
+              std::vector<size_t>(group_xsize * group_ysize, 0);
+          std::vector<std::unique_ptr<BitWriter>> group_codes;
+          JXL_RETURN_IF_ERROR(ComputeEncodingData(
+              cparams, frame_info, metadata, frame_data, jpeg_data.get(), x0,
+              y0, xsize, ysize, cms, pool, frame_header, *enc_modular,
+              *enc_state, &group_codes, aux_out));
+        }
+        return true;
+      };
+      Status st = RunBandPipeline(frame_data, *jpeg_data, group_dim,
+                                  num_bands, process_sweep_band);
       enc_state->jpeg_stats_mode = 0;
-      return true;
+      return st;
     };
 
     // Sweep A: DC histogram + coefficient zero counts. JPEG frames
@@ -2679,18 +2903,10 @@ JXL_NOINLINE Status EncodeFrameStreaming(
 
     JXL_RETURN_IF_ERROR(ResetJpegBandScan(frame_data, jpeg_data.get()));
   }
-  size_t current_band_dc_y = static_cast<size_t>(-1);
-  for (size_t i = 0; i < dc_group_order.size(); ++i) {
+  auto process_patch = [&](size_t i) -> Status {
     size_t dc_ix = dc_group_order[i];
     size_t dc_y = dc_ix / dc_group_xsize;
     size_t dc_x = dc_ix % dc_group_xsize;
-    if (jpeg_data && frame_data.HasJpegBandSource() &&
-        dc_y != current_band_dc_y) {
-      JXL_RETURN_IF_ERROR(DecodeJpegBand(
-          frame_data, *jpeg_data, dc_y,
-          frame_header.ToFrameDimensions().group_dim));
-      current_band_dc_y = dc_y;
-    }
     size_t y0 = dc_y * dc_group_size;
     size_t x0 = dc_x * dc_group_size;
     size_t ysize = std::min<size_t>(dc_group_size, frame_data.ysize - y0);
@@ -2766,6 +2982,26 @@ JXL_NOINLINE Status EncodeFrameStreaming(
         global_group_codes[2 + dc_group_order.size() + global_ac_idx] =
             std::move(group_codes[j]);
       }
+    }
+    return true;
+  };
+  if (jpeg_data && frame_data.HasJpegBandSource()) {
+    const size_t num_bands = dc_group_order.size() / dc_group_xsize;
+    auto process_band = [&](size_t dc_y) -> Status {
+      const size_t i_begin = dc_y * dc_group_xsize;
+      const size_t i_end =
+          std::min(i_begin + dc_group_xsize, dc_group_order.size());
+      for (size_t i = i_begin; i < i_end; ++i) {
+        JXL_RETURN_IF_ERROR(process_patch(i));
+      }
+      return true;
+    };
+    JXL_RETURN_IF_ERROR(RunBandPipeline(
+        frame_data, *jpeg_data, frame_header.ToFrameDimensions().group_dim,
+        num_bands, process_band));
+  } else {
+    for (size_t i = 0; i < dc_group_order.size(); ++i) {
+      JXL_RETURN_IF_ERROR(process_patch(i));
     }
   }
   if (jpeg_data && frame_data.HasJpegBandSource()) {
