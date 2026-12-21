@@ -25,6 +25,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -2280,6 +2281,657 @@ TEST(EncodeTest, OutputModeComparisonTest) {
   //   over mode 1 (~0.22% of the ~285 kB file).
   EXPECT_LT(m1d.size(), m2d.size());
   EXPECT_SLIGHTLY_BELOW(m2d.size() - m1d.size(), 750);
+}
+
+namespace {
+
+// How encoded bytes are collected from the encoder in the output-mode
+// tests below.
+enum class OutputSink {
+  kProcessOutput,       // JxlEncoderProcessOutput with a doubling buffer
+  kProcessOutputSmall,  // JxlEncoderProcessOutput with 32-byte chunks
+  kAdapterSeekable,     // output processor, large buffers, seekable
+  kAdapterTinyBuffers,  // output processor, 1-byte buffers, seekable
+  kAdapterNonSeekable,  // output processor, large buffers, not seekable
+};
+
+struct TranscodeOptions {
+  int output_mode = 0;
+  int group_order = 0;
+  bool store_metadata = true;
+  OutputSink sink = OutputSink::kProcessOutput;
+  JxlMemoryManager* memory_manager = nullptr;
+};
+
+std::vector<uint8_t> CollectOutput(JxlEncoder* enc, OutputSink sink) {
+  if (sink == OutputSink::kProcessOutput) {
+    std::vector<uint8_t> compressed(64);
+    uint8_t* next_out = compressed.data();
+    size_t avail_out = compressed.size();
+    ProcessEncoder(enc, compressed, next_out, avail_out);
+    return compressed;
+  }
+  if (sink == OutputSink::kProcessOutputSmall) {
+    std::vector<uint8_t> compressed;
+    uint8_t buffer[32];
+    JxlEncoderStatus status = JXL_ENC_NEED_MORE_OUTPUT;
+    while (status == JXL_ENC_NEED_MORE_OUTPUT) {
+      uint8_t* next_out = buffer;
+      size_t avail_out = sizeof(buffer);
+      status = JxlEncoderProcessOutput(enc, &next_out, &avail_out);
+      compressed.insert(compressed.end(), buffer, next_out);
+    }
+    EXPECT_EQ(JXL_ENC_SUCCESS, status);
+    return compressed;
+  }
+  const bool large_buffers = sink != OutputSink::kAdapterTinyBuffers;
+  const bool can_seek = sink != OutputSink::kAdapterNonSeekable;
+  JxlStreamingAdapter adapter(enc, large_buffers, can_seek);
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderFlushInput(enc));
+  adapter.CheckFinalWatermarkPosition();
+  return std::move(adapter).output();
+}
+
+// Transcodes a single JPEG frame and returns the encoded bytes.
+std::vector<uint8_t> TranscodeJPEG(const std::vector<uint8_t>& orig,
+                                   const TranscodeOptions& options) {
+  JxlEncoderPtr enc = JxlEncoderMake(options.memory_manager);
+  EXPECT_NE(nullptr, enc.get());
+  JxlEncoderFrameSettings* frame_settings =
+      JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+  EXPECT_NE(nullptr, frame_settings);
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderFrameSettingsSetOption(
+                frame_settings, JXL_ENC_FRAME_SETTING_OUTPUT_MODE,
+                options.output_mode));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderFrameSettingsSetOption(
+                frame_settings, JXL_ENC_FRAME_SETTING_GROUP_ORDER,
+                options.group_order));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderStoreJPEGMetadata(
+                enc.get(), options.store_metadata ? JXL_TRUE : JXL_FALSE));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderAddJPEGFrame(frame_settings, orig.data(), orig.size()));
+  JxlEncoderCloseInput(enc.get());
+  return CollectOutput(enc.get(), options.sink);
+}
+
+void ExpectJPEGReconstruction(const std::vector<uint8_t>& compressed,
+                              const std::vector<uint8_t>& orig) {
+  jxl::extras::JXLDecompressParams dparams;
+  jxl::test::DefaultAcceptedFormats(dparams);
+  std::vector<uint8_t> decoded_jpeg_bytes;
+  jxl::extras::PackedPixelFile ppf;
+  ASSERT_TRUE(DecodeImageJXL(compressed.data(), compressed.size(), dparams,
+                             nullptr, &ppf, &decoded_jpeg_bytes));
+  EXPECT_EQ(decoded_jpeg_bytes.size(), orig.size());
+  EXPECT_EQ(0, memcmp(decoded_jpeg_bytes.data(), orig.data(), orig.size()));
+}
+
+struct BoxInfo {
+  std::string type;
+  size_t header_size = 0;
+  size_t data_size = 0;
+  const uint8_t* data = nullptr;
+};
+
+std::vector<BoxInfo> ParseBoxes(const std::vector<uint8_t>& bytes) {
+  std::vector<BoxInfo> boxes;
+  size_t pos = 0;
+  while (pos + 8 <= bytes.size()) {
+    uint64_t box_size = LoadBE32(bytes.data() + pos);
+    size_t header_size = 8;
+    if (box_size == 1) {
+      box_size = LoadBE64(bytes.data() + pos + 8);
+      header_size = 16;
+    }
+    if (box_size == 0) box_size = bytes.size() - pos;
+    EXPECT_GE(box_size, header_size);
+    EXPECT_LE(pos + box_size, bytes.size());
+    if (box_size < header_size || pos + box_size > bytes.size()) break;
+    BoxInfo box;
+    box.type.assign(reinterpret_cast<const char*>(bytes.data() + pos + 4), 4);
+    box.header_size = header_size;
+    box.data_size = static_cast<size_t>(box_size) - header_size;
+    box.data = bytes.data() + pos + header_size;
+    boxes.push_back(box);
+    pos += static_cast<size_t>(box_size);
+  }
+  EXPECT_EQ(pos, bytes.size());
+  return boxes;
+}
+
+uint32_t FtypMinorVersion(const std::vector<uint8_t>& bytes) {
+  for (const BoxInfo& box : ParseBoxes(bytes)) {
+    if (box.type == "ftyp") {
+      EXPECT_GE(box.data_size, 8u);
+      return LoadBE32(box.data + 4);
+    }
+  }
+  ADD_FAILURE() << "no ftyp box found";
+  return 0;
+}
+
+// Concatenates jxlc/jxlp payloads in jxlp counter order, verifying that
+// counters are sequential starting at 0 and that only the last jxlp box
+// carries the last-box flag. Returns the codestream bytes.
+std::vector<uint8_t> ReassembleCodestream(const std::vector<uint8_t>& bytes) {
+  std::vector<std::vector<uint8_t>> by_counter;
+  std::vector<bool> last_flags;
+  for (const BoxInfo& box : ParseBoxes(bytes)) {
+    if (box.type == "jxlc") {
+      EXPECT_TRUE(by_counter.empty());
+      by_counter.emplace_back(box.data, box.data + box.data_size);
+      last_flags.push_back(true);
+    } else if (box.type == "jxlp") {
+      EXPECT_GE(box.data_size, 4u);
+      uint32_t counter = LoadBE32(box.data);
+      const bool is_last = (counter & 0x80000000u) != 0;
+      counter &= 0x7FFFFFFFu;
+      EXPECT_EQ(counter, by_counter.size());
+      by_counter.emplace_back(box.data + 4, box.data + box.data_size);
+      last_flags.push_back(is_last);
+    }
+  }
+  EXPECT_FALSE(by_counter.empty());
+  for (size_t i = 0; i < last_flags.size(); ++i) {
+    EXPECT_EQ(last_flags[i], i + 1 == last_flags.size());
+  }
+  std::vector<uint8_t> codestream;
+  for (const auto& part : by_counter) {
+    codestream.insert(codestream.end(), part.begin(), part.end());
+  }
+  return codestream;
+}
+
+size_t CountJxlpBoxes(const std::vector<uint8_t>& bytes) {
+  size_t count = 0;
+  for (const BoxInfo& box : ParseBoxes(bytes)) {
+    if (box.type == "jxlp") count++;
+  }
+  return count;
+}
+
+// Memory manager that tracks current and peak bytes in use, modeled on
+// tools/tracking_memory_manager.
+class ByteTrackingMemoryManager {
+ public:
+  ByteTrackingMemoryManager() {
+    outer_.opaque = this;
+    outer_.alloc = &Alloc;
+    outer_.free = &Free;
+  }
+  JxlMemoryManager* get() { return &outer_; }
+  size_t peak_bytes() const { return peak_bytes_; }
+  size_t total_bytes_allocated() const { return total_bytes_allocated_; }
+
+ private:
+  static void* Alloc(void* opaque, size_t size) {
+    auto* self = reinterpret_cast<ByteTrackingMemoryManager*>(opaque);
+    void* result = malloc(size);
+    if (result != nullptr) {
+      std::lock_guard<std::mutex> guard(self->mutex_);
+      self->allocations_[result] = size;
+      self->bytes_in_use_ += size;
+      self->total_bytes_allocated_ += size;
+      self->peak_bytes_ = std::max(self->peak_bytes_, self->bytes_in_use_);
+    }
+    return result;
+  }
+  static void Free(void* opaque, void* address) {
+    if (address == nullptr) return;
+    auto* self = reinterpret_cast<ByteTrackingMemoryManager*>(opaque);
+    {
+      std::lock_guard<std::mutex> guard(self->mutex_);
+      auto it = self->allocations_.find(address);
+      if (it != self->allocations_.end()) {
+        self->bytes_in_use_ -= it->second;
+        self->allocations_.erase(it);
+      }
+    }
+    free(address);
+  }
+
+  JxlMemoryManager outer_;
+  std::mutex mutex_;
+  std::unordered_map<void*, size_t> allocations_;
+  size_t bytes_in_use_ = 0;
+  size_t peak_bytes_ = 0;
+  size_t total_bytes_allocated_ = 0;
+};
+
+// Output processor that starts failing (returns no buffer) once a byte
+// budget is exhausted.
+class FailingOutputProcessor {
+ public:
+  explicit FailingOutputProcessor(size_t byte_budget)
+      : byte_budget_(byte_budget) {}
+
+  void Install(JxlEncoder* enc) {
+    JxlEncoderOutputProcessor processor;
+    processor.opaque = this;
+    processor.get_buffer =
+        METHOD_TO_C_CALLBACK(&FailingOutputProcessor::GetBuffer);
+    processor.release_buffer =
+        METHOD_TO_C_CALLBACK(&FailingOutputProcessor::ReleaseBuffer);
+    processor.seek = METHOD_TO_C_CALLBACK(&FailingOutputProcessor::Seek);
+    processor.set_finalized_position =
+        METHOD_TO_C_CALLBACK(&FailingOutputProcessor::SetFinalizedPosition);
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetOutputProcessor(enc, processor));
+  }
+
+  void* GetBuffer(size_t* size) {
+    if (position_ >= byte_budget_) {
+      *size = 0;
+      return nullptr;
+    }
+    size_t chunk = std::min(*size, byte_budget_ - position_);
+    if (position_ + chunk > output_.size()) {
+      output_.resize(position_ + chunk);
+    }
+    *size = chunk;
+    return output_.data() + position_;
+  }
+  void ReleaseBuffer(size_t written_bytes) { position_ += written_bytes; }
+  void Seek(uint64_t position) { position_ = static_cast<size_t>(position); }
+  void SetFinalizedPosition(uint64_t) {}
+
+ private:
+  size_t byte_budget_;
+  size_t position_ = 0;
+  std::vector<uint8_t> output_;
+};
+
+}  // namespace
+
+// JPEG transcoding must reconstruct bit-exactly and decode to the same
+// pixels in every output mode, through every output sink.
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JPEGOutputModeReconstructionTest) {
+  const std::vector<std::string> jpeg_paths = {
+      "jxl/flower/flower.png.im_q85_420.jpg",
+      "jxl/flower/flower_cropped.jpg",
+      "jxl/flower/flower.png.im_q85_444.jpg",
+      "jxl/flower/flower.png.im_q85_420_progr.jpg",
+      "jxl/jpeg_reconstruction/1x1_exif_xmp.jpg",
+      "jxl/jpeg_reconstruction/bicycles_restarts.jpg",
+      "jxl/jpeg_reconstruction/sideways_bench.jpg",
+  };
+  const std::vector<OutputSink> sinks = {
+      OutputSink::kProcessOutput, OutputSink::kProcessOutputSmall,
+      OutputSink::kAdapterSeekable, OutputSink::kAdapterTinyBuffers,
+      OutputSink::kAdapterNonSeekable,
+  };
+  for (const std::string& jpeg_path : jpeg_paths) {
+    const std::vector<uint8_t> orig = jxl::test::ReadTestData(jpeg_path);
+    const std::vector<uint8_t> reference = TranscodeJPEG(orig, {});
+    ExpectJPEGReconstruction(reference, orig);
+    for (int output_mode : {0, 1, 2}) {
+      std::vector<uint8_t> mode_reference;
+      for (OutputSink sink : sinks) {
+        TranscodeOptions options;
+        options.output_mode = output_mode;
+        options.sink = sink;
+        const std::vector<uint8_t> compressed = TranscodeJPEG(orig, options);
+        EXPECT_FALSE(compressed.empty());
+        ExpectJPEGReconstruction(compressed, orig);
+        EXPECT_TRUE(SameDecodedPixels(reference, compressed));
+        if (mode_reference.empty()) {
+          mode_reference = compressed;
+        } else {
+          // The sink must not change the produced bytes.
+          EXPECT_EQ(compressed, mode_reference);
+        }
+      }
+    }
+  }
+}
+
+// For one-shot frames (including JPEG frames), output mode 1 writes the
+// canonical header + TOC + sections sequence and therefore produces
+// exactly the mode 0 bytes, honoring the group order permutation.
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JPEGOutputModeByteIdentityTest) {
+  const std::vector<uint8_t> orig =
+      jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_420.jpg");
+  for (int group_order : {0, 1}) {
+    TranscodeOptions options0;
+    options0.group_order = group_order;
+    TranscodeOptions options1 = options0;
+    options1.output_mode = 1;
+    TranscodeOptions options2 = options0;
+    options2.output_mode = 2;
+    const std::vector<uint8_t> m0 = TranscodeJPEG(orig, options0);
+    const std::vector<uint8_t> m1 = TranscodeJPEG(orig, options1);
+    const std::vector<uint8_t> m2 = TranscodeJPEG(orig, options2);
+    EXPECT_EQ(m0, m1);
+    // The mode 2 boxes reassemble to the mode 0 codestream.
+    EXPECT_EQ(ReassembleCodestream(m2), ReassembleCodestream(m0));
+    EXPECT_EQ(FtypMinorVersion(m2), 1u);
+  }
+  // Without stored JPEG metadata, mode 0 is a naked codestream and mode 2
+  // reassembles to exactly those bytes.
+  TranscodeOptions options0;
+  options0.store_metadata = false;
+  TranscodeOptions options2 = options0;
+  options2.output_mode = 2;
+  const std::vector<uint8_t> m0 = TranscodeJPEG(orig, options0);
+  const std::vector<uint8_t> m2 = TranscodeJPEG(orig, options2);
+  ASSERT_GE(m0.size(), 2u);
+  EXPECT_EQ(m0[0], 0xFF);
+  EXPECT_EQ(m0[1], 0x0A);
+  EXPECT_EQ(ReassembleCodestream(m2), m0);
+}
+
+// Mode 2 writes the frame header, TOC, and each section as separate jxlp
+// boxes (after the codestream header box), with jbrd before the frame
+// boxes when JPEG metadata is stored.
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JPEGOutputMode2ContainerTest) {
+  const std::vector<uint8_t> orig =
+      jxl::test::ReadTestData("jxl/flower/flower_cropped.jpg");
+  TranscodeOptions options;
+  options.output_mode = 2;
+  const std::vector<uint8_t> compressed = TranscodeJPEG(orig, options);
+  ExpectJPEGReconstruction(compressed, orig);
+
+  const std::vector<BoxInfo> boxes = ParseBoxes(compressed);
+  ASSERT_GE(boxes.size(), 4u);
+  EXPECT_EQ(boxes[0].type, "JXL ");
+  EXPECT_EQ(boxes[1].type, "ftyp");
+  EXPECT_EQ(FtypMinorVersion(compressed), 1u);
+  // jbrd comes after the codestream header box and before the frame boxes.
+  EXPECT_EQ(boxes[2].type, "jxlp");
+  EXPECT_EQ(boxes[3].type, "jbrd");
+  // 1040x1040: 25 groups in 1 DC group => 28 TOC sections; plus the
+  // codestream header, frame header, and TOC boxes.
+  EXPECT_EQ(CountJxlpBoxes(compressed), 31u);
+  // Counters are sequential and the codestream reassembles (checked inside
+  // ReassembleCodestream).
+  EXPECT_FALSE(ReassembleCodestream(compressed).empty());
+
+  // A 1x1 JPEG produces a single section.
+  const std::vector<uint8_t> orig_1x1 =
+      jxl::test::ReadTestData("jxl/jpeg_reconstruction/1x1_exif_xmp.jpg");
+  const std::vector<uint8_t> compressed_1x1 = TranscodeJPEG(orig_1x1, options);
+  ExpectJPEGReconstruction(compressed_1x1, orig_1x1);
+  EXPECT_EQ(CountJxlpBoxes(compressed_1x1), 4u);
+}
+
+// Using output mode 2 for a later frame after a mode 0 frame wrote an ftyp
+// version 0 container is an API usage error. (If both frames are queued
+// before any output is written, the encoder picks ftyp version 1 upfront
+// and mode 2 is accepted, so the first frame is flushed first.)
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JPEGOutputMode2AfterV0Test) {
+  const std::vector<uint8_t> orig =
+      jxl::test::ReadTestData("jxl/flower/flower_cropped.jpg");
+  JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+  ASSERT_NE(nullptr, enc.get());
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderStoreJPEGMetadata(enc.get(), JXL_TRUE));
+  JxlStreamingAdapter adapter(enc.get(), /*return_large_buffers=*/true,
+                              /*can_seek=*/true);
+  auto add_frame = [&](int output_mode, bool is_last) {
+    JxlEncoderFrameSettings* frame_settings =
+        JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+    ASSERT_NE(nullptr, frame_settings);
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderFrameSettingsSetOption(
+                  frame_settings, JXL_ENC_FRAME_SETTING_OUTPUT_MODE,
+                  output_mode));
+    JxlFrameHeader frame_header;
+    JxlEncoderInitFrameHeader(&frame_header);
+    frame_header.duration = 1;
+    frame_header.is_last = is_last ? JXL_TRUE : JXL_FALSE;
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderSetFrameHeader(frame_settings, &frame_header));
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderAddJPEGFrame(frame_settings, orig.data(), orig.size()));
+  };
+  add_frame(0, /*is_last=*/false);
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderFlushInput(enc.get()));
+  add_frame(2, /*is_last=*/true);
+  JxlEncoderCloseInput(enc.get());
+  EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderFlushInput(enc.get()));
+}
+
+// jxlp counters continue across frames, and multi-frame codestreams
+// reassemble to the mode 0 codestream.
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JPEGMultiFrameOutputModeTest) {
+  const std::vector<uint8_t> orig =
+      jxl::test::ReadTestData("jxl/flower/flower_cropped.jpg");
+  auto encode_two_frames = [&](int output_mode) {
+    JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+    EXPECT_NE(nullptr, enc.get());
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderStoreJPEGMetadata(enc.get(), JXL_TRUE));
+    for (int i = 0; i < 2; ++i) {
+      JxlEncoderFrameSettings* frame_settings =
+          JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+      EXPECT_NE(nullptr, frame_settings);
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderFrameSettingsSetOption(
+                    frame_settings, JXL_ENC_FRAME_SETTING_OUTPUT_MODE,
+                    output_mode));
+      JxlFrameHeader frame_header;
+      JxlEncoderInitFrameHeader(&frame_header);
+      frame_header.duration = 100;
+      frame_header.is_last = i == 1 ? JXL_TRUE : JXL_FALSE;
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderSetFrameHeader(frame_settings, &frame_header));
+      EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderAddJPEGFrame(frame_settings,
+                                                        orig.data(),
+                                                        orig.size()));
+    }
+    JxlEncoderCloseInput(enc.get());
+    return CollectOutput(enc.get(), OutputSink::kAdapterSeekable);
+  };
+  const std::vector<uint8_t> m0 = encode_two_frames(0);
+  const std::vector<uint8_t> m2 = encode_two_frames(2);
+  EXPECT_TRUE(SameDecodedPixels(m0, m2));
+  EXPECT_EQ(ReassembleCodestream(m2), ReassembleCodestream(m0));
+}
+
+// A mid-output sink failure is reported as an encoder error.
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JPEGOutputProcessorFailureTest) {
+  const std::vector<uint8_t> orig =
+      jxl::test::ReadTestData("jxl/flower/flower_cropped.jpg");
+  for (int output_mode : {0, 2}) {
+    for (size_t budget : {0u, 1000u}) {
+      JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+      ASSERT_NE(nullptr, enc.get());
+      JxlEncoderFrameSettings* frame_settings =
+          JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+      ASSERT_NE(nullptr, frame_settings);
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderFrameSettingsSetOption(
+                    frame_settings, JXL_ENC_FRAME_SETTING_OUTPUT_MODE,
+                    output_mode));
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderStoreJPEGMetadata(enc.get(), JXL_TRUE));
+      EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderAddJPEGFrame(frame_settings,
+                                                        orig.data(),
+                                                        orig.size()));
+      JxlEncoderCloseInput(enc.get());
+      FailingOutputProcessor processor(budget);
+      processor.Install(enc.get());
+      EXPECT_EQ(JXL_ENC_ERROR, JxlEncoderFlushInput(enc.get()));
+    }
+  }
+}
+
+// Section-streamed output eliminates the full-frame output copy: writing
+// through a seekable output processor allocates at least half the
+// compressed size fewer bytes in total than the buffered ProcessOutput
+// path (which retains the output in internal buffers), and does not
+// increase peak memory. (Peak memory itself is dominated by the encode
+// working set for this image, so it is asserted as a no-regression bound
+// rather than an improvement.)
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JPEGStreamingOutputMemoryTest) {
+  const std::vector<uint8_t> orig =
+      jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_444.jpg");
+  for (int output_mode : {0, 2}) {
+    ByteTrackingMemoryManager mm_internal;
+    TranscodeOptions options_internal;
+    options_internal.output_mode = output_mode;
+    options_internal.sink = OutputSink::kProcessOutput;
+    options_internal.memory_manager = mm_internal.get();
+    const std::vector<uint8_t> compressed_internal =
+        TranscodeJPEG(orig, options_internal);
+
+    ByteTrackingMemoryManager mm_external;
+    TranscodeOptions options_external;
+    options_external.output_mode = output_mode;
+    options_external.sink = OutputSink::kAdapterSeekable;
+    options_external.memory_manager = mm_external.get();
+    const std::vector<uint8_t> compressed_external =
+        TranscodeJPEG(orig, options_external);
+
+    EXPECT_EQ(compressed_internal, compressed_external);
+    EXPECT_LT(mm_external.total_bytes_allocated() +
+                  compressed_external.size() / 2,
+              mm_internal.total_bytes_allocated())
+        << "mode " << output_mode << ": total_internal="
+        << mm_internal.total_bytes_allocated()
+        << " total_external=" << mm_external.total_bytes_allocated()
+        << " compressed=" << compressed_external.size();
+    EXPECT_LE(mm_external.peak_bytes(),
+              mm_internal.peak_bytes() + compressed_external.size() / 8)
+        << "mode " << output_mode
+        << ": peak_internal=" << mm_internal.peak_bytes()
+        << " peak_external=" << mm_external.peak_bytes();
+  }
+}
+
+// The frame index box records codestream offsets; its contents must not
+// depend on the output mode (jxlp box headers are excluded from the
+// offsets).
+TEST(EncodeTest, FrameIndexBoxOutputModeTest) {
+  const size_t xsize = 257;
+  const size_t ysize = 259;
+  JxlPixelFormat pixel_format = {3, JXL_TYPE_UINT16, JXL_BIG_ENDIAN, 0};
+  auto encode_animation = [&](int output_mode) {
+    JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+    EXPECT_NE(nullptr, enc.get());
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderUseContainer(enc.get(), JXL_TRUE));
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetCodestreamLevel(enc.get(), 10));
+    JxlBasicInfo basic_info;
+    JxlEncoderInitBasicInfo(&basic_info);
+    basic_info.xsize = xsize;
+    basic_info.ysize = ysize;
+    basic_info.bits_per_sample = 16;
+    basic_info.have_animation = JXL_TRUE;
+    basic_info.animation.tps_numerator = 1;
+    basic_info.animation.tps_denominator = 1;
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &basic_info));
+    JxlColorEncoding color_encoding;
+    JxlColorEncodingSetToSRGB(&color_encoding, JXL_FALSE);
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderSetColorEncoding(enc.get(), &color_encoding));
+    for (int i = 0; i < 2; ++i) {
+      std::vector<uint8_t> pixels =
+          jxl::test::GetSomeTestImage(xsize, ysize, 3, i);
+      JxlEncoderFrameSettings* frame_settings =
+          JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+      EXPECT_NE(nullptr, frame_settings);
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderFrameSettingsSetOption(
+                    frame_settings, JXL_ENC_FRAME_SETTING_BUFFERING, 0));
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderFrameSettingsSetOption(
+                    frame_settings, JXL_ENC_FRAME_SETTING_OUTPUT_MODE,
+                    output_mode));
+      EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderFrameSettingsSetOption(
+                                     frame_settings, JXL_ENC_FRAME_INDEX_BOX,
+                                     1));
+      JxlFrameHeader frame_header;
+      JxlEncoderInitFrameHeader(&frame_header);
+      frame_header.duration = 1;
+      frame_header.is_last = i == 1 ? JXL_TRUE : JXL_FALSE;
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderSetFrameHeader(frame_settings, &frame_header));
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderAddImageFrame(frame_settings, &pixel_format,
+                                        pixels.data(), pixels.size()));
+    }
+    JxlEncoderCloseInput(enc.get());
+    return CollectOutput(enc.get(), OutputSink::kProcessOutput);
+  };
+  const std::vector<uint8_t> m0 = encode_animation(0);
+  const std::vector<uint8_t> m2 = encode_animation(2);
+  EXPECT_TRUE(SameDecodedPixels(m0, m2));
+  EXPECT_EQ(ReassembleCodestream(m2), ReassembleCodestream(m0));
+  auto jxli_contents = [](const std::vector<uint8_t>& bytes) {
+    for (const BoxInfo& box : ParseBoxes(bytes)) {
+      if (box.type == "jxli") {
+        return std::vector<uint8_t>(box.data, box.data + box.data_size);
+      }
+    }
+    return std::vector<uint8_t>();
+  };
+  EXPECT_FALSE(jxli_contents(m0).empty());
+  EXPECT_EQ(jxli_contents(m0), jxli_contents(m2));
+}
+
+// One-shot pixel frames get the same output-mode treatment as JPEG
+// frames: mode 1 is byte-identical to mode 0, and mode 2 reassembles to
+// the mode 0 codestream. With progressive DC, the DC special frame is
+// written as its own jxlp box.
+TEST(EncodeTest, OneShotPixelOutputModeTest) {
+  const size_t xsize = 257;
+  const size_t ysize = 259;
+  JxlPixelFormat pixel_format = {3, JXL_TYPE_UINT16, JXL_BIG_ENDIAN, 0};
+  std::vector<uint8_t> pixels = jxl::test::GetSomeTestImage(xsize, ysize, 3, 0);
+  auto encode_pixels = [&](int output_mode, int progressive_dc) {
+    JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+    EXPECT_NE(nullptr, enc.get());
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderUseContainer(enc.get(), JXL_TRUE));
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetCodestreamLevel(enc.get(), 10));
+    JxlBasicInfo basic_info;
+    JxlEncoderInitBasicInfo(&basic_info);
+    basic_info.xsize = xsize;
+    basic_info.ysize = ysize;
+    basic_info.bits_per_sample = 16;
+    EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &basic_info));
+    JxlColorEncoding color_encoding;
+    JxlColorEncodingSetToSRGB(&color_encoding, JXL_FALSE);
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderSetColorEncoding(enc.get(), &color_encoding));
+    JxlEncoderFrameSettings* frame_settings =
+        JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+    EXPECT_NE(nullptr, frame_settings);
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderSetFrameDistance(frame_settings, 1.0f));
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderFrameSettingsSetOption(
+                  frame_settings, JXL_ENC_FRAME_SETTING_EFFORT, 3));
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderFrameSettingsSetOption(
+                  frame_settings, JXL_ENC_FRAME_SETTING_BUFFERING, 0));
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderFrameSettingsSetOption(
+                  frame_settings, JXL_ENC_FRAME_SETTING_OUTPUT_MODE,
+                  output_mode));
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderFrameSettingsSetOption(
+                  frame_settings, JXL_ENC_FRAME_SETTING_PROGRESSIVE_DC,
+                  progressive_dc));
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderAddImageFrame(frame_settings, &pixel_format,
+                                      pixels.data(), pixels.size()));
+    JxlEncoderCloseInput(enc.get());
+    return CollectOutput(enc.get(), OutputSink::kAdapterSeekable);
+  };
+  const std::vector<uint8_t> m0 = encode_pixels(0, 0);
+  const std::vector<uint8_t> m1 = encode_pixels(1, 0);
+  const std::vector<uint8_t> m2 = encode_pixels(2, 0);
+  EXPECT_EQ(m0, m1);
+  EXPECT_TRUE(SameDecodedPixels(m0, m2));
+  EXPECT_EQ(ReassembleCodestream(m2), ReassembleCodestream(m0));
+
+  const std::vector<uint8_t> m0_dc = encode_pixels(0, 1);
+  const std::vector<uint8_t> m2_dc = encode_pixels(2, 1);
+  EXPECT_TRUE(SameDecodedPixels(m0_dc, m2_dc));
+  EXPECT_EQ(ReassembleCodestream(m2_dc), ReassembleCodestream(m0_dc));
+  // The DC special frame adds exactly one jxlp box.
+  EXPECT_EQ(CountJxlpBoxes(m2_dc), CountJxlpBoxes(m2) + 1);
 }
 
 TEST(EncodeTest, StripAlphaSetting) {

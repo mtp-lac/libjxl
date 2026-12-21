@@ -408,6 +408,10 @@ typedef enum {
    * 1 = seek-based streaming: write group data first, then seek back to write
    *     the frame header and TOC. Reduces peak memory for large images.
    *     Requires a seekable output stream. Produces maximally compatible files.
+   *     For frames that are encoded in one shot (including JPEG frames added
+   *     with @ref JxlEncoderAddJPEGFrame), all section sizes are known
+   *     upfront, so no seeking or TOC padding is needed and the output is
+   *     identical to mode 0.
    * 2 = out-of-order jxlp streaming: each codestream section is a separate
    *     jxlp box written in encoding order; jxlp counters reflect codestream
    *     order so a decoder can reassemble a standard, progressively decodable
@@ -415,6 +419,8 @@ typedef enum {
    *     output seeking. Requires ftyp version 1, which is not supported by
    *     older decoders. If mode 2 is used for any frame, it must also be used
    *     for the first frame (the ftyp version cannot be changed once written).
+   *     Applies to one-shot frames (including JPEG frames) as well: the frame
+   *     header, TOC, and each section are written as separate jxlp boxes.
    */
   JXL_ENC_FRAME_SETTING_OUTPUT_MODE = 40,
 

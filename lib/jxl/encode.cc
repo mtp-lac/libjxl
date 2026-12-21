@@ -1198,13 +1198,10 @@ jxl::Status JxlEncoder::ProcessOneEnqueuedInput() {
       JXL_RETURN_IF_ERROR(AppendData(output_processor, header_bytes));
     }
 
-    // For mode 2: frame_start_pos points to where EncodeFrame may leave a
-    // 12-byte gap on one-shot fallback; we detect and fill it via n1 below.
-    if (output_mode == 2) {
-      frame_start_pos = output_processor.CurrentPosition();
-      box_header_size = 12;
-    }
-    const uint32_t n1 = jxlp_counter;
+    // In mode 2, EncodeFrame writes its own jxlp boxes and advances
+    // jxlp_counter, so no box header placeholder is needed here (fast
+    // lossless frames never reach mode 2; they are downgraded to mode 1
+    // when queued).
 
     if (input_frame) {
       frame_index_box.AddFrame(codestream_bytes_written_end_of_frame, duration,
@@ -1288,16 +1285,10 @@ jxl::Status JxlEncoder::ProcessOneEnqueuedInput() {
     codestream_bytes_written_end_of_frame +=
         content_size - header_bytes.size() - (jxlp_counter - n0) * 12;
 
-    if (MustUseContainer(output_mode) &&
-        (output_mode != 2 || jxlp_counter == n1)) {
+    if (MustUseContainer(output_mode) && output_mode != 2) {
       JXL_RETURN_IF_ERROR(output_processor.Seek(frame_start_pos));
       std::vector<uint8_t> box_header(box_header_size);
-      // For mode 2 fallback the box wraps only the frame data (not
-      // header_bytes).
-      const size_t frame_content_size =
-          output_mode == 2
-              ? content_size - (frame_start_pos - content_start) - 12
-              : content_size;
+      const size_t frame_content_size = content_size;
       if (!use_large_box &&
           frame_content_size >= jxl::kLargeBoxContentSizeThreshold) {
         // Assuming our upper bound estimate is correct, this should never
