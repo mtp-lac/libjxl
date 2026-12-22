@@ -2988,6 +2988,15 @@ bool CanStreamJpegFrame(const CompressParams& cparams, size_t xsize,
     return false;
   }
   const CompressParams& cparams_resolved = resolved;
+  // JPEG transcoding streams only on an explicit buffering request:
+  // with buffering=-1 (auto) the one-shot path is used, so default
+  // transcode output stays byte-identical to the non-streaming
+  // encoder. Unlike pixel frames, streaming changes JPEG transcode
+  // output size (per-DC-group entropy clustering), so auto-streaming
+  // it would silently change default output.
+  if (cparams_resolved.buffering < 0) {
+    return false;
+  }
   if (!BufferingAllowsStreaming(cparams_resolved, xsize, ysize)) {
     return false;
   }
