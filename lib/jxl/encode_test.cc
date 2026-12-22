@@ -3194,6 +3194,11 @@ JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegStreamingGateTest) {
   cparams.buffering = 0;
   EXPECT_FALSE(GateForJPEG(f420, cparams, /*store_metadata=*/false));
 
+  // buffering=-1 (auto) does not stream JPEG transcoding: streaming
+  // is explicit opt-in (1/2/3) so default output stays one-shot.
+  cparams.buffering = -1;
+  EXPECT_FALSE(GateForJPEG(f420, cparams, /*store_metadata=*/false));
+
   // buffering=1 requires a dimension above 2048.
   cparams.buffering = 1;
   EXPECT_TRUE(GateForJPEG(f420, cparams, /*store_metadata=*/false));
