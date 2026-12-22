@@ -310,7 +310,9 @@ jobs:
       shell: 'bash'
       run: |
         set -x
-        unzip -q vcpkg.zip
+        # Git Bash on the Windows runners has no unzip; use PowerShell.
+        powershell -NoProfile -Command \
+          "Expand-Archive -Path vcpkg.zip -DestinationPath . -Force"
         rm -rf ${VCPKG_ROOT}
         mv vcpkg-${VCPKG_VERSION} ${VCPKG_ROOT}
         ${VCPKG_ROOT}/bootstrap-vcpkg.sh
