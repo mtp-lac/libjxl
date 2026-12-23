@@ -1089,7 +1089,11 @@ jxl::Status JxlEncoder::ProcessOneEnqueuedInput() {
 
       // The jbrd box refers to the first frame (JPEG reconstruction is
       // only supported for it), so write that frame's metadata here,
-      // with the initial headers, even if this input is a box.
+      // with the initial headers, even if this input is a box. A
+      // band-streamed first frame serializes its reconstruction data
+      // only after its scan has been decoded during encoding; its jbrd
+      // box is written in the frame branch below, just before the
+      // frame's boxes.
       if (store_jpeg_metadata && first_frame &&
           !first_frame->jpeg_metadata.empty()) {
         JXL_RETURN_IF_ERROR(AppendBoxWithContents(
@@ -1173,10 +1177,23 @@ jxl::Status JxlEncoder::ProcessOneEnqueuedInput() {
     size_t box_header_size =
         use_large_box ? jxl::kLargeBoxHeaderSize : jxl::kSmallBoxHeaderSize;
 
-    size_t frame_start_pos = output_processor.CurrentPosition();
-    const size_t n0 = jxlp_counter;
+    // A band-streamed first frame with stored JPEG metadata (output
+    // mode 0 only, per the streaming gate) serializes its jbrd data
+    // during encoding, after the header block above has run. Encode
+    // such a frame into a capture buffer first, then write the jbrd
+    // box and the captured frame bytes with the usual box wrapping.
+    const bool defer_jbrd =
+        input_frame && !first_frame_done_ &&
+        input_frame->frame_data.JpegMetadataPending();
+    JXL_ENSURE(!defer_jbrd || output_mode == 0);
+    JxlEncoderOutputProcessorWrapper capture(&memory_manager);
+    JxlEncoderOutputProcessorWrapper* frame_output =
+        defer_jbrd ? &capture : &output_processor;
 
-    if (MustUseContainer(output_mode) && output_mode != 2) {
+    size_t frame_start_pos = output_processor.CurrentPosition();
+    size_t n0 = jxlp_counter;
+
+    if (!defer_jbrd && MustUseContainer(output_mode) && output_mode != 2) {
       if (!last_frame || jxlp_counter > 0) {
         // If this is the last frame and no jxlp boxes were used yet, it's
         // slightly more efficient to write a jxlc box since it has 4 bytes
@@ -1186,9 +1203,9 @@ jxl::Status JxlEncoder::ProcessOneEnqueuedInput() {
       JXL_RETURN_IF_ERROR(
           output_processor.Seek(frame_start_pos + box_header_size));
     }
-    const size_t content_start = output_processor.CurrentPosition();
+    size_t content_start = output_processor.CurrentPosition();
 
-    if (!header_bytes.empty()) {
+    if (!defer_jbrd && !header_bytes.empty()) {
       if (output_mode == 2) {
         uint8_t hdr[jxl::kLargeBoxHeaderSize + 4];
         const size_t hdr_size = jxl::WriteBoxHeader(
@@ -1264,12 +1281,33 @@ jxl::Status JxlEncoder::ProcessOneEnqueuedInput() {
       uint32_t jxlp_ctr = static_cast<uint32_t>(jxlp_counter);
       if (!jxl::EncodeFrame(&memory_manager, frame_cparams, frame_info,
                             &metadata, input_frame->frame_data, cms,
-                            thread_pool.get(), &output_processor,
+                            thread_pool.get(), frame_output,
                             input_frame->option_values.aux_out, &jxlp_ctr)) {
         return JXL_API_ERROR(this, JXL_ENC_ERR_GENERIC,
                              "Failed to encode frame");
       }
       jxlp_counter = jxlp_ctr;
+      first_frame_done_ = true;
+      if (defer_jbrd) {
+        JXL_RETURN_IF_ERROR(AppendBoxWithContents(
+            jxl::MakeBoxType("jbrd"),
+            input_frame->frame_data.SerializedJpegMetadata()));
+        frame_start_pos = output_processor.CurrentPosition();
+        n0 = jxlp_counter;
+        if (!last_frame || jxlp_counter > 0) {
+          box_header_size += 4;  // jxlp_counter field
+        }
+        JXL_RETURN_IF_ERROR(
+            output_processor.Seek(frame_start_pos + box_header_size));
+        content_start = output_processor.CurrentPosition();
+        if (!header_bytes.empty()) {
+          JXL_RETURN_IF_ERROR(AppendData(output_processor, header_bytes));
+        }
+        JXL_RETURN_IF_ERROR(capture.SetFinalizedPosition());
+        std::vector<uint8_t> frame_bytes;
+        JXL_RETURN_IF_ERROR(capture.CopyOutput(frame_bytes));
+        JXL_RETURN_IF_ERROR(AppendData(output_processor, frame_bytes));
+      }
       last_used_cparams = input_frame->option_values.cparams;
     } else {
       JXL_ENSURE(fast_lossless_frame);
@@ -2426,6 +2464,8 @@ JxlEncoderStatus JxlEncoderAddJPEGFrame(
 
   std::unique_ptr<jxl::jpeg::JPEGData> jpeg_data;
   bool can_stream_jpeg = false;
+  std::unique_ptr<jxl::JxlEncoderChunkedFrameAdapter::JpegBandSource>
+      band_source;
   auto decode_jpg = [&]() -> jxl::Status {
     jpeg_data = jxl::make_unique<jxl::jpeg::JPEGData>();
     jxl::jpeg::JpegPrePass prepass;
@@ -2439,6 +2479,30 @@ JxlEncoderStatus JxlEncoderAddJPEGFrame(
         *jpeg_data, prepass, parser_state.is_progressive,
         frame_settings->enc->store_jpeg_metadata,
         frame_settings->enc->metadata.m.num_extra_channels);
+    if (can_stream_jpeg) {
+      // Band-streamed transcoding: keep the header skeleton, a copy of
+      // the input, and a scan decoder ready for band decoding during
+      // encoding. Header-class validation (quant index fixup, scan
+      // progression) runs now so its errors keep their Add-time timing;
+      // entropy-data errors surface at JxlEncoderProcessOutput.
+      JXL_RETURN_IF_ERROR(jxl::jpeg::JpegFixupIndexes(jpeg_data.get()));
+      band_source = jxl::make_unique<
+          jxl::JxlEncoderChunkedFrameAdapter::JpegBandSource>();
+      band_source->input.assign(buffer, buffer + size);
+      band_source->parser_state = std::move(parser_state);
+      band_source->scan_decoder =
+          jxl::make_unique<jxl::jpeg::JpegScanDecoder>();
+      JXL_RETURN_IF_ERROR(band_source->scan_decoder->Init(
+          band_source->input.data(), band_source->input.size(),
+          band_source->parser_state.pos,
+          band_source->parser_state.dc_huff_lut,
+          band_source->parser_state.ac_huff_lut,
+          band_source->parser_state.scan_progression,
+          band_source->parser_state.is_progressive, jpeg_data.get()));
+      band_source->store_metadata =
+          frame_settings->enc->store_jpeg_metadata;
+      return true;
+    }
     JXL_RETURN_IF_ERROR(
         jxl::jpeg::ReadJpegRest(buffer, size, &parser_state, jpeg_data.get()));
     return true;
@@ -2542,7 +2606,11 @@ JxlEncoderStatus JxlEncoderAddJPEGFrame(
                            "Need to preserve EXIF and XMP to allow JPEG "
                            "bitstream reconstruction");
     }
-    if (!jxl::jpeg::EncodeJPEGData(&frame_settings->enc->memory_manager,
+    // For band-streamed frames the reconstruction data can only be
+    // serialized after the scan has been decoded during encoding;
+    // EncodeFrameStreaming serializes it then (see FinishJpegBand).
+    if (!can_stream_jpeg &&
+        !jxl::jpeg::EncodeJPEGData(&frame_settings->enc->memory_manager,
                                    *jpeg_data, &jpeg_metadata,
                                    frame_settings->values.cparams)) {
       return JXL_API_ERROR(
@@ -2555,6 +2623,9 @@ JxlEncoderStatus JxlEncoderAddJPEGFrame(
       xsize, ysize, frame_settings->enc->metadata.m.num_extra_channels);
   frame_data.SetJPEGData(std::move(jpeg_data));
   frame_data.SetCanStreamJpeg(can_stream_jpeg);
+  if (band_source) {
+    frame_data.SetJpegBandSource(std::move(band_source));
+  }
 
   // JxlEncoderQueuedFrame is a struct with no constructors, so we use the
   // default move constructor there.

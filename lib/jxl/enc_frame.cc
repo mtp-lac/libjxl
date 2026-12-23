@@ -847,7 +847,185 @@ Status CheckJpegQuantRatios(const int* qt) {
 // conversion, dequant matrices, quantizer, and the DC thresholds / block
 // context map derived from the luma DC histogram. Runs once per frame;
 // per-patch conversion reuses the result.
+// Read access to JPEG coefficients by JXL channel and component block row,
+// in global (whole-frame) block coordinates. The full-frame implementation
+// below wraps a parsed JPEGData; band-streamed decoding will provide a
+// band-backed implementation with the same interface.
+struct JpegCoeffAccessor {
+  virtual ~JpegCoeffAccessor() = default;
+  virtual const int16_t* BlockRow(size_t channel,
+                                  size_t comp_block_y) const = 0;
+};
+
+struct FullFrameJpegAccessor : public JpegCoeffAccessor {
+  FullFrameJpegAccessor(const jpeg::JPEGData& jpeg_data,
+                        const std::array<int, 3>& jpeg_c_map)
+      : jpeg_data(jpeg_data), jpeg_c_map(jpeg_c_map) {}
+  const int16_t* BlockRow(size_t channel, size_t comp_block_y) const override {
+    const jpeg::JPEGComponent& comp = jpeg_data.components[jpeg_c_map[channel]];
+    return comp.coeffs.data() +
+           comp.width_in_blocks * kDCTBlockSize * comp_block_y;
+  }
+  const jpeg::JPEGData& jpeg_data;
+  const std::array<int, 3>& jpeg_c_map;
+};
+
+
+// Band-backed accessor: reads the DC-group-row band currently held by
+// the frame adapter's band source.
+struct BandJpegAccessor : public JpegCoeffAccessor {
+  BandJpegAccessor(const jpeg::JPEGData& jpeg_data,
+                   const std::array<int, 3>& jpeg_c_map,
+                   const JxlEncoderChunkedFrameAdapter::JpegBandSource& band)
+      : jpeg_data(jpeg_data), jpeg_c_map(jpeg_c_map), band(band) {}
+  const int16_t* BlockRow(size_t channel, size_t comp_block_y) const override {
+    const int comp_idx = jpeg_c_map[channel];
+    const jpeg::JPEGComponent& comp = jpeg_data.components[comp_idx];
+    const size_t local_y = comp_block_y - band.band_y0[comp_idx];
+    JXL_DASSERT(local_y < band.band_rows[comp_idx]);
+    return band.band_coeffs[comp_idx].data() +
+           comp.width_in_blocks * kDCTBlockSize * local_y;
+  }
+  const jpeg::JPEGData& jpeg_data;
+  const std::array<int, 3>& jpeg_c_map;
+  const JxlEncoderChunkedFrameAdapter::JpegBandSource& band;
+};
+
+struct BandBlockSink : public jpeg::JpegBlockSink {
+  BandBlockSink(const jpeg::JPEGData& jpeg_data,
+                JxlEncoderChunkedFrameAdapter::JpegBandSource* band)
+      : jpeg_data(jpeg_data), band(band) {}
+  jpeg::coeff_t* GetBlock(int comp_idx, int block_x, int block_y) override {
+    const jpeg::JPEGComponent& comp = jpeg_data.components[comp_idx];
+    const size_t local_y =
+        static_cast<size_t>(block_y) - band->band_y0[comp_idx];
+    JXL_DASSERT(local_y < band->band_rows[comp_idx]);
+    return band->band_coeffs[comp_idx].data() +
+           (local_y * comp.width_in_blocks + static_cast<size_t>(block_x)) *
+               kDCTBlockSize;
+  }
+  const jpeg::JPEGData& jpeg_data;
+  JxlEncoderChunkedFrameAdapter::JpegBandSource* band;
+};
+
+// Decodes the MCU rows covering DC-group row dc_y into the band
+// buffers, replacing the previous band. group_dim is the frame's group
+// dimension in pixels; one DC group spans group_dim luma block rows.
+Status DecodeJpegBand(JxlEncoderChunkedFrameAdapter& frame_data,
+                      const jpeg::JPEGData& jpeg_data, size_t dc_y,
+                      size_t group_dim) {
+  auto* band = frame_data.GetJpegBandSource();
+  JXL_ENSURE(band != nullptr && band->scan_decoder != nullptr);
+  if (band->band_dc_y == dc_y) return true;
+  int max_v_samp = 1;
+  for (const auto& comp : jpeg_data.components) {
+    max_v_samp = std::max(max_v_samp, comp.v_samp_factor);
+  }
+  const size_t band_luma_rows = group_dim;
+  JXL_ENSURE(band_luma_rows % static_cast<size_t>(max_v_samp) == 0);
+  jpeg::JpegScanDecoder* decoder = band->scan_decoder.get();
+  const int target_mcu_row = std::min(
+      decoder->mcu_rows_total(),
+      static_cast<int>((dc_y + 1) * band_luma_rows /
+                       static_cast<size_t>(max_v_samp)));
+  const int rows_to_decode = target_mcu_row - decoder->mcu_row();
+  JXL_ENSURE(rows_to_decode >= 0);
+  const size_t num_comps = jpeg_data.components.size();
+  band->band_coeffs.assign(num_comps, {});
+  band->band_y0.assign(num_comps, 0);
+  band->band_rows.assign(num_comps, 0);
+  for (size_t c = 0; c < num_comps; ++c) {
+    const jpeg::JPEGComponent& comp = jpeg_data.components[c];
+    const size_t rows =
+        static_cast<size_t>(rows_to_decode) * comp.v_samp_factor;
+    band->band_y0[c] = dc_y * band_luma_rows * comp.v_samp_factor /
+                       static_cast<size_t>(max_v_samp);
+    band->band_rows[c] = rows;
+    band->band_coeffs[c].assign(
+        static_cast<size_t>(comp.width_in_blocks) * rows * kDCTBlockSize, 0);
+  }
+  BandBlockSink sink(jpeg_data, band);
+  JXL_RETURN_IF_ERROR(decoder->DecodeMcuRows(rows_to_decode, &sink));
+  band->band_dc_y = dc_y;
+  return true;
+}
+
+// Finishes band decoding after the last band: scan-end checks, the
+// remaining marker parse, and JPEG reconstruction serialization when
+// requested. Releases the retained input copy.
+Status FinishJpegBand(JxlEncoderChunkedFrameAdapter& frame_data,
+                      jpeg::JPEGData* jpeg_data,
+                      JxlMemoryManager* memory_manager,
+                      const CompressParams& cparams) {
+  auto* band = frame_data.GetJpegBandSource();
+  JXL_ENSURE(band != nullptr && band->scan_decoder != nullptr);
+  if (band->finished) return true;
+  size_t pos = 0;
+  JXL_RETURN_IF_ERROR(band->scan_decoder->Finish(&pos));
+  band->parser_state.pos = pos;
+  JXL_RETURN_IF_ERROR(jpeg::FinishJpegBandParse(
+      band->input.data(), band->input.size(), &band->parser_state,
+      jpeg_data));
+  if (band->store_metadata) {
+    JXL_RETURN_IF_ERROR(jpeg::EncodeJPEGData(
+        memory_manager, *jpeg_data, &band->serialized_metadata, cparams));
+  }
+  band->finished = true;
+  std::vector<uint8_t>().swap(band->input);
+  band->band_coeffs.clear();
+  return true;
+}
+
+// Safety net for a band-source frame that reaches the one-shot path
+// (the gate and CanDoStreamingEncoding use the same cparams, so this
+// should not happen): decode the whole scan into the components'
+// coefficient arrays and finish the parse, so the full-frame accessor
+// works as usual.
+Status MaterializeJpegBandCoeffs(JxlEncoderChunkedFrameAdapter& frame_data,
+                                 jpeg::JPEGData* jpeg_data,
+                                 JxlMemoryManager* memory_manager,
+                                 const CompressParams& cparams) {
+  auto* band = frame_data.GetJpegBandSource();
+  JXL_ENSURE(band != nullptr && band->scan_decoder != nullptr);
+  if (band->finished) return true;
+  struct FullSink : public jpeg::JpegBlockSink {
+    explicit FullSink(jpeg::JPEGData* jpg) : jpg(jpg) {}
+    jpeg::coeff_t* GetBlock(int comp_idx, int block_x, int block_y) override {
+      jpeg::JPEGComponent& comp = jpg->components[comp_idx];
+      return comp.coeffs.data() +
+             (static_cast<size_t>(block_y) * comp.width_in_blocks +
+              static_cast<size_t>(block_x)) *
+                 kDCTBlockSize;
+    }
+    jpeg::JPEGData* jpg;
+  };
+  for (auto& comp : jpeg_data->components) {
+    comp.coeffs.assign(static_cast<size_t>(comp.width_in_blocks) *
+                           comp.height_in_blocks * kDCTBlockSize,
+                       0);
+  }
+  FullSink sink(jpeg_data);
+  JXL_RETURN_IF_ERROR(
+      band->scan_decoder->DecodeMcuRows(std::numeric_limits<int>::max(),
+                                        &sink));
+  return FinishJpegBand(frame_data, jpeg_data, memory_manager, cparams);
+}
+
+// How the DC context thresholds are derived. The one-shot path uses the
+// whole-image luma DC histogram (byte-identical to the historical
+// behaviour). Band-streamed transcoding cannot see the whole image
+// before the first patch encodes, so it uses either the first band's
+// histogram or fixed uniform cuts; the choice affects only density.
+enum class JpegDcThresholdMode {
+  kFullHistogram,
+  kFirstBandHistogram,
+  kFixed,
+};
+
 Status ComputeJpegTranscodeGlobals(const jpeg::JPEGData& jpeg_data,
+                                   const JpegCoeffAccessor& accessor,
+                                   JpegDcThresholdMode threshold_mode,
+                                   size_t histo_y0, size_t histo_y1,
                                    const FrameHeader& frame_header,
                                    ModularFrameEncoder* enc_modular,
                                    PassesEncoderState* enc_state,
@@ -915,22 +1093,26 @@ Status ComputeJpegTranscodeGlobals(const jpeg::JPEGData& jpeg_data,
                      enc_state->cparams.force_cfl_jpeg_recompression &&
                      jpeg_data.components.size() == 3;
 
-  // DC thresholds from the whole-image luma DC histogram.
+  // DC thresholds from the luma DC histogram (whole image, or the
+  // first band when band-streaming), or fixed uniform cuts.
   // JPEG DC is from -1024 to 1023.
   const jpeg::JPEGComponent& luma =
       jpeg_data.components[globals->jpeg_c_map[1]];
+  const size_t total_dc =
+      static_cast<size_t>(luma.width_in_blocks) * luma.height_in_blocks;
   std::vector<size_t> dc_counts(2048, 0);
-  size_t total_dc = 0;
-  for (size_t by = 0; by < luma.height_in_blocks; ++by) {
-    const int16_t* row =
-        luma.coeffs.data() + by * luma.width_in_blocks * kDCTBlockSize;
-    for (size_t bx = 0; bx < luma.width_in_blocks; ++bx) {
-      int idc = row[bx * kDCTBlockSize];
-      if (!globals->dc_zero) {
-        idc += 1024 / globals->qt_dc[1];
+  size_t sampled_dc = 0;
+  if (threshold_mode != JpegDcThresholdMode::kFixed) {
+    for (size_t by = histo_y0; by < histo_y1; ++by) {
+      const int16_t* row = accessor.BlockRow(1, by);
+      for (size_t bx = 0; bx < luma.width_in_blocks; ++bx) {
+        int idc = row[bx * kDCTBlockSize];
+        if (!globals->dc_zero) {
+          idc += 1024 / globals->qt_dc[1];
+        }
+        dc_counts[std::min<uint32_t>(idc + 1024, 2047)]++;
+        sampled_dc++;
       }
-      dc_counts[std::min<uint32_t>(idc + 1024, 2047)]++;
-      total_dc++;
     }
   }
 
@@ -945,13 +1127,19 @@ Status ComputeJpegTranscodeGlobals(const jpeg::JPEGData& jpeg_data,
                        CeilLog2Nonzero(static_cast<unsigned>(qt_ac_sum)) - 7;
   // up to 8 buckets, based on luma only
   num_thresholds = jxl::Clamp1(num_thresholds, 1, 7);
-  size_t cumsum = 0;
-  size_t cut = total_dc / (num_thresholds + 1);
-  for (int j = 0; j < 2048; j++) {
-    cumsum += dc_counts[j];
-    if (cumsum > cut) {
-      dct[1].push_back(j - 1025);
-      cut = total_dc * (dct[1].size() + 1) / (num_thresholds + 1);
+  if (threshold_mode == JpegDcThresholdMode::kFixed) {
+    for (int k = 0; k < num_thresholds; k++) {
+      dct[1].push_back(-1025 + 2048 * (k + 1) / (num_thresholds + 1));
+    }
+  } else {
+    size_t cumsum = 0;
+    size_t cut = sampled_dc / (num_thresholds + 1);
+    for (int j = 0; j < 2048; j++) {
+      cumsum += dc_counts[j];
+      if (cumsum > cut) {
+        dct[1].push_back(j - 1025);
+        cut = sampled_dc * (dct[1].size() + 1) / (num_thresholds + 1);
+      }
     }
   }
   num_dc_ctxs = dct[1].size() + 1;
@@ -980,29 +1168,6 @@ Status ComputeJpegTranscodeGlobals(const jpeg::JPEGData& jpeg_data,
   JXL_ENSURE(shared.block_ctx_map.num_ctxs <= 16);
   return true;
 }
-
-// Read access to JPEG coefficients by JXL channel and component block row,
-// in global (whole-frame) block coordinates. The full-frame implementation
-// below wraps a parsed JPEGData; band-streamed decoding will provide a
-// band-backed implementation with the same interface.
-struct JpegCoeffAccessor {
-  virtual ~JpegCoeffAccessor() = default;
-  virtual const int16_t* BlockRow(size_t channel,
-                                  size_t comp_block_y) const = 0;
-};
-
-struct FullFrameJpegAccessor : public JpegCoeffAccessor {
-  FullFrameJpegAccessor(const jpeg::JPEGData& jpeg_data,
-                        const std::array<int, 3>& jpeg_c_map)
-      : jpeg_data(jpeg_data), jpeg_c_map(jpeg_c_map) {}
-  const int16_t* BlockRow(size_t channel, size_t comp_block_y) const override {
-    const jpeg::JPEGComponent& comp = jpeg_data.components[jpeg_c_map[channel]];
-    return comp.coeffs.data() +
-           comp.width_in_blocks * kDCTBlockSize * comp_block_y;
-  }
-  const jpeg::JPEGData& jpeg_data;
-  const std::array<int, 3>& jpeg_c_map;
-};
 
 // Converts the JPEG coefficients of one patch (the frame_dim-sized region
 // at global block origin (patch_bx0, patch_by0)) into enc_state: AC
@@ -1256,6 +1421,9 @@ Status ConvertJpegPatch(const jpeg::JPEGData& jpeg_data,
 }
 
 Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
+                                  const JpegCoeffAccessor& accessor,
+                                  JpegDcThresholdMode threshold_mode,
+                                  size_t histo_y0, size_t histo_y1,
                                   const FrameHeader& frame_header, size_t x0,
                                   size_t y0, ThreadPool* pool,
                                   ModularFrameEncoder* enc_modular,
@@ -1264,10 +1432,9 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
   if (!enc_state->jpeg_globals) {
     enc_state->jpeg_globals = jxl::make_unique<JpegTranscodeGlobals>();
     JXL_RETURN_IF_ERROR(ComputeJpegTranscodeGlobals(
-        jpeg_data, frame_header, enc_modular, enc_state,
-        enc_state->jpeg_globals.get()));
+        jpeg_data, accessor, threshold_mode, histo_y0, histo_y1, frame_header,
+        enc_modular, enc_state, enc_state->jpeg_globals.get()));
   }
-  FullFrameJpegAccessor accessor(jpeg_data, enc_state->jpeg_globals->jpeg_c_map);
   return ConvertJpegPatch(jpeg_data, accessor, frame_header, x0 / kBlockDim,
                           y0 / kBlockDim, pool, enc_modular, enc_state,
                           *enc_state->jpeg_globals);
@@ -1811,8 +1978,29 @@ Status ComputeEncodingData(
       pass.ac_tokens.resize(shared.frame_dim.num_groups);
     }
     if (jpeg_data) {
-      JXL_RETURN_IF_ERROR(ComputeJPEGTranscodingData(
-          *jpeg_data, frame_header, x0, y0, pool, &enc_modular, &enc_state));
+      // Band-streamed frames read coefficients from the current band
+      // and derive DC thresholds from the first band; all other JPEG
+      // frames use the full-frame accessor and whole-image histogram.
+      const std::array<int, 3> jpeg_c_map = JpegOrder(
+          frame_header.color_transform, jpeg_data->components.size() == 1);
+      if (frame_data.HasJpegBandSource()) {
+        const auto* band = frame_data.GetJpegBandSource();
+        const int luma_comp = jpeg_c_map[1];
+        const size_t histo_y0 = band->band_y0[luma_comp];
+        const size_t histo_y1 = histo_y0 + band->band_rows[luma_comp];
+        BandJpegAccessor accessor(*jpeg_data, jpeg_c_map, *band);
+        JXL_RETURN_IF_ERROR(ComputeJPEGTranscodingData(
+            *jpeg_data, accessor, JpegDcThresholdMode::kFirstBandHistogram,
+            histo_y0, histo_y1, frame_header, x0, y0, pool, &enc_modular,
+            &enc_state));
+      } else {
+        FullFrameJpegAccessor accessor(*jpeg_data, jpeg_c_map);
+        const size_t luma_rows =
+            jpeg_data->components[jpeg_c_map[1]].height_in_blocks;
+        JXL_RETURN_IF_ERROR(ComputeJPEGTranscodingData(
+            *jpeg_data, accessor, JpegDcThresholdMode::kFullHistogram, 0,
+            luma_rows, frame_header, x0, y0, pool, &enc_modular, &enc_state));
+      }
     } else {
       // VarDCT operates in floating-point frequency space and cannot represent
       // non-finite sample values (e.g. NaN/Inf inputs or nonlinear transfer
@@ -2297,10 +2485,18 @@ JXL_NOINLINE Status EncodeFrameStreaming(
     }
     return AppendData(*output_processor, bytes);
   };
+  size_t current_band_dc_y = static_cast<size_t>(-1);
   for (size_t i = 0; i < dc_group_order.size(); ++i) {
     size_t dc_ix = dc_group_order[i];
     size_t dc_y = dc_ix / dc_group_xsize;
     size_t dc_x = dc_ix % dc_group_xsize;
+    if (jpeg_data && frame_data.HasJpegBandSource() &&
+        dc_y != current_band_dc_y) {
+      JXL_RETURN_IF_ERROR(DecodeJpegBand(
+          frame_data, *jpeg_data, dc_y,
+          frame_header.ToFrameDimensions().group_dim));
+      current_band_dc_y = dc_y;
+    }
     size_t y0 = dc_y * dc_group_size;
     size_t x0 = dc_x * dc_group_size;
     size_t ysize = std::min<size_t>(dc_group_size, frame_data.ysize - y0);
@@ -2377,6 +2573,10 @@ JXL_NOINLINE Status EncodeFrameStreaming(
             std::move(group_codes[j]);
       }
     }
+  }
+  if (jpeg_data && frame_data.HasJpegBandSource()) {
+    JXL_RETURN_IF_ERROR(
+        FinishJpegBand(frame_data, jpeg_data.get(), memory_manager, cparams));
   }
   if (frame_header.encoding == FrameEncoding::kVarDCT) {
     JXL_ASSIGN_OR_RETURN(
@@ -2495,6 +2695,10 @@ Status EncodeFrameOneShot(JxlMemoryManager* memory_manager,
   JXL_ASSIGN_OR_RETURN(auto enc_modular,
                        ModularFrameEncoder::Create(memory_manager, frame_header,
                                                    cparams, false));
+  if (jpeg_data && frame_data.HasJpegBandSource()) {
+    JXL_RETURN_IF_ERROR(MaterializeJpegBandCoeffs(
+        frame_data, jpeg_data.get(), memory_manager, cparams));
+  }
   std::vector<std::unique_ptr<BitWriter>> group_codes;
   JXL_RETURN_IF_ERROR(ComputeEncodingData(
       cparams, frame_info, metadata, frame_data, jpeg_data.get(), 0, 0,

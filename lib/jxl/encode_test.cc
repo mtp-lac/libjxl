@@ -34,6 +34,7 @@
 #include "lib/extras/dec/decode.h"
 #include "lib/extras/dec/jxl.h"
 #include "lib/extras/metrics.h"
+#include "lib/extras/enc/jpg.h"
 #include "lib/extras/packed_image.h"
 #include "lib/jxl/base/byte_order.h"
 #include "lib/jxl/base/c_callback_support.h"
@@ -3354,6 +3355,145 @@ JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegStreamingCenterfirstTest) {
       ExpectJPEGReconstruction(streamed, orig);
     }
   }
+}
+
+// Band-streamed transcoding of a tall generated JPEG (six DC-group
+// rows): decoded pixels and reconstruction match the one-shot
+// transcode, and peak tracked memory stays well below the one-shot
+// peak because whole-frame coefficients are never retained.
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegBandStreamingMemoryTest) {
+  const size_t xsize = 800;
+  const size_t ysize = 12000;
+  jxl::extras::PackedPixelFile ppf;
+  ppf.info.xsize = xsize;
+  ppf.info.ysize = ysize;
+  ppf.info.num_color_channels = 3;
+  ppf.info.bits_per_sample = 8;
+  ppf.info.uses_original_profile = JXL_TRUE;
+  JxlColorEncodingSetToSRGB(&ppf.color_encoding, JXL_FALSE);
+  const JxlPixelFormat format{3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+  JXL_TEST_ASSIGN_OR_DIE(jxl::extras::PackedFrame frame,
+                         jxl::extras::PackedFrame::Create(xsize, ysize,
+                                                          format));
+  uint8_t* pixels = static_cast<uint8_t*>(frame.color.pixels());
+  for (size_t y = 0; y < ysize; ++y) {
+    for (size_t x = 0; x < xsize; ++x) {
+      const uint8_t v = static_cast<uint8_t>((x * 3 + y * 5) % 251);
+      uint8_t* p = pixels + (y * xsize + x) * 3;
+      p[0] = v;
+      p[1] = static_cast<uint8_t>((v * 2) % 256);
+      p[2] = static_cast<uint8_t>(255 - v);
+    }
+  }
+  ppf.frames.emplace_back(std::move(frame));
+  auto jpeg_encoder = jxl::extras::GetJPEGEncoder();
+  if (jpeg_encoder == nullptr) {
+    GTEST_SKIP() << "JPEG encoder not available in this build";
+  }
+  jxl::extras::EncodedImage encoded;
+  ASSERT_TRUE(jpeg_encoder->Encode(ppf, &encoded, nullptr));
+  ASSERT_EQ(encoded.bitstreams.size(), 1u);
+  const std::vector<uint8_t>& jpeg = encoded.bitstreams[0];
+
+  auto encode_with_tracking = [&](int buffering, size_t* peak) {
+    ByteTrackingMemoryManager tracking;
+    TranscodeOptions options;
+    options.buffering = buffering;
+    options.output_mode = 1;
+    options.store_metadata = false;
+    options.sink = OutputSink::kAdapterSeekable;
+    options.memory_manager = tracking.get();
+    std::vector<uint8_t> out = TranscodeJPEG(jpeg, options);
+    *peak = tracking.peak_bytes();
+    return out;
+  };
+  size_t peak_oneshot = 0;
+  size_t peak_streamed = 0;
+  const std::vector<uint8_t> oneshot = encode_with_tracking(0, &peak_oneshot);
+  const std::vector<uint8_t> streamed = encode_with_tracking(2, &peak_streamed);
+  EXPECT_TRUE(SameDecodedPixels(streamed, oneshot));
+  EXPECT_LT(peak_streamed, peak_oneshot / 2)
+      << "streamed peak " << peak_streamed << " vs one-shot peak "
+      << peak_oneshot;
+
+  // Reconstruction through the deferred-jbrd path (mode 0, metadata).
+  TranscodeOptions options;
+  options.buffering = 2;
+  ExpectJPEGReconstruction(TranscodeJPEG(jpeg, options), jpeg);
+}
+
+// With band-streamed transcoding, entropy-data errors surface at
+// JxlEncoderProcessOutput instead of JxlEncoderAddJPEGFrame; the
+// one-shot fallback keeps the Add-time error.
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegBandErrorTimingTest) {
+  std::vector<uint8_t> orig =
+      jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_420_R13B.jpg");
+  // Corrupt the first restart marker's index (D0 -> D1). The marker
+  // pre-pass still sees a structurally complete stream, so the
+  // streaming gate approves it; the scan decoder rejects the restart
+  // sequence when it reaches the marker.
+  size_t rst_pos = orig.size();
+  for (size_t i = 2; i + 1 < orig.size(); ++i) {
+    if (orig[i] != 0xff) continue;
+    const uint8_t marker = orig[i + 1];
+    if (marker == 0x00 || marker == 0xff) continue;
+    if (marker >= 0xd0 && marker <= 0xd7) {
+      rst_pos = i;
+      break;
+    }
+    if (marker == 0xda) {
+      // Skip the SOS segment header; entropy data follows.
+      const size_t seg_len =
+          (static_cast<size_t>(orig[i + 2]) << 8) | orig[i + 3];
+      i += 1 + seg_len;
+      continue;
+    }
+    if (marker == 0xd9) break;
+    const size_t seg_len =
+        (static_cast<size_t>(orig[i + 2]) << 8) | orig[i + 3];
+    i += 1 + seg_len;
+  }
+  ASSERT_LT(rst_pos, orig.size());
+  ASSERT_EQ(orig[rst_pos + 1], 0xd0);
+  orig[rst_pos + 1] = 0xd1;
+
+  auto try_encode = [&](int buffering, bool* add_ok, bool* output_ok) {
+    JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+    ASSERT_NE(nullptr, enc.get());
+    JxlEncoderFrameSettings* frame_settings =
+        JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+    ASSERT_NE(nullptr, frame_settings);
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderFrameSettingsSetOption(
+                  frame_settings, JXL_ENC_FRAME_SETTING_BUFFERING, buffering));
+    *add_ok = JxlEncoderAddJPEGFrame(frame_settings, orig.data(),
+                                     orig.size()) == JXL_ENC_SUCCESS;
+    *output_ok = false;
+    if (!*add_ok) return;
+    JxlEncoderCloseInput(enc.get());
+    std::vector<uint8_t> out(65536);
+    uint8_t* next_out = out.data();
+    size_t avail_out = out.size();
+    JxlEncoderStatus status = JXL_ENC_NEED_MORE_OUTPUT;
+    while (status == JXL_ENC_NEED_MORE_OUTPUT) {
+      status = JxlEncoderProcessOutput(enc.get(), &next_out, &avail_out);
+      if (avail_out == 0) {
+        const size_t offset = next_out - out.data();
+        out.resize(out.size() * 2);
+        next_out = out.data() + offset;
+        avail_out = out.size() - offset;
+      }
+    }
+    *output_ok = (status == JXL_ENC_SUCCESS);
+  };
+
+  bool add_ok = false;
+  bool output_ok = false;
+  try_encode(0, &add_ok, &output_ok);
+  EXPECT_FALSE(add_ok);
+  try_encode(2, &add_ok, &output_ok);
+  EXPECT_TRUE(add_ok);
+  EXPECT_FALSE(output_ok);
 }
 
 JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegAddErrorTimingTest) {

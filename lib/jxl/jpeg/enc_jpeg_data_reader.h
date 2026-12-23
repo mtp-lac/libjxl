@@ -94,6 +94,22 @@ Status ReadJpegHeaderPhase(const uint8_t* data, size_t len,
 Status ReadJpegRest(const uint8_t* data, size_t len, JpegParserState* state,
                     JPEGData* jpg);
 
+// Maps each component's quant_idx from quantization table id to the
+// table's position in jpg->quant (the fixup FinishJpegParse performs at
+// the end of a full parse). Band-streamed transcoding runs it right
+// after the header phase so that header-class errors keep their
+// Add-time timing; it must run exactly once per stream.
+Status JpegFixupIndexes(JPEGData* jpg);
+
+// Completes a parse whose first scan was decoded band by band with
+// JpegScanDecoder (already finished): parses the remaining markers and
+// runs the supplemental checks of FinishJpegParse, except the index
+// fixup, which band-streamed transcoding performs earlier via
+// JpegFixupIndexes. The stream must have a single scan (the band
+// pipeline's gate guarantees this).
+Status FinishJpegBandParse(const uint8_t* data, size_t len,
+                           JpegParserState* state, JPEGData* jpg);
+
 // Helper structure to read bits from the entropy coded data segment.
 struct BitReaderState {
   BitReaderState(const uint8_t* data, const size_t len, size_t pos)

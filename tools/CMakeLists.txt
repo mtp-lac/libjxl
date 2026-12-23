@@ -353,6 +353,7 @@ if(JPEGXL_ENABLE_TOOLS)
     decode_basic_info_fuzzer
     cjxl_fuzzer
     streaming_fuzzer
+    jpeg_transcode_fuzzer
     icc_codec_fuzzer
     fields_fuzzer
     rans_fuzzer

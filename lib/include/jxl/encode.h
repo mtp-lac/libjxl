@@ -353,6 +353,19 @@ typedef enum {
    * 3 = deprecated; same as 2, but also sets output mode to 1.
    *
    * Output buffering is controlled via @ref JXL_ENC_FRAME_SETTING_OUTPUT_MODE.
+   *
+   * For JPEG frames added with @ref JxlEncoderAddJPEGFrame, this setting
+   * controls band-streamed transcoding: when buffering allows streaming
+   * and the JPEG is a sequential, interleaved 1- or 3-component stream
+   * (the common baseline case), the encoder transcodes it in
+   * DC-group-row bands, so peak memory does not grow with the image
+   * height. Other JPEGs (e.g. progressive or non-interleaved) and
+   * settings incompatible with streaming (resampling, progressive DC,
+   * extra channels, stored JPEG metadata with output modes 1 and 2)
+   * fall back to the one-shot transcode, with output identical to
+   * buffering 0. Band-streamed output decodes to the same pixels and
+   * reconstructs the same JPEG as the one-shot transcode, but is not
+   * byte-identical to it.
    */
   JXL_ENC_FRAME_SETTING_BUFFERING = 34,
 
@@ -667,6 +680,14 @@ JXL_EXPORT JxlEncoderStatus JxlEncoderSetFrameBitDepth(
  * Note, this can only be used to add JPEG frames for lossless compression. To
  * encode with lossy compression, the JPEG must be decoded manually and a pixel
  * buffer added using JxlEncoderAddImageFrame.
+ *
+ * When band-streamed transcoding is used (see
+ * @ref JXL_ENC_FRAME_SETTING_BUFFERING), this function validates the JPEG
+ * headers and structure, but entropy-data errors (corrupt Huffman codes,
+ * restart-marker mismatches, truncated scan data) are reported by
+ * @ref JxlEncoderProcessOutput instead of here. If output has already
+ * been produced for the frame when such an error occurs, the encoder
+ * must be discarded, as with other mid-frame encode failures.
  *
  * @param frame_settings set of options and metadata for this frame. Also
  * includes reference to the encoder object.
