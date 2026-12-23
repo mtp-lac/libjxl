@@ -742,12 +742,14 @@ bool ProcessRestart(const uint8_t* data, const size_t len,
   return true;
 }
 
-Status ProcessScan(const uint8_t* data, const size_t len,
-                   const std::vector<HuffmanTableEntry>& dc_huff_lut,
-                   const std::vector<HuffmanTableEntry>& ac_huff_lut,
-                   uint16_t scan_progression[kMaxComponents][kDCTBlockSize],
-                   bool is_progressive, size_t* pos, JPEGData* jpg) {
-  JXL_RETURN_IF_ERROR(ProcessSOS(data, len, pos, jpg));
+// Decodes the entropy data of the most recently parsed scan
+// (jpg->scan_info.back(), filled by ProcessSOS) starting at *pos, and
+// leaves *pos at the next marker.
+Status DecodeScanBody(const uint8_t* data, const size_t len,
+                      const std::vector<HuffmanTableEntry>& dc_huff_lut,
+                      const std::vector<HuffmanTableEntry>& ac_huff_lut,
+                      uint16_t scan_progression[kMaxComponents][kDCTBlockSize],
+                      bool is_progressive, size_t* pos, JPEGData* jpg) {
   JPEGScanInfo* scan_info = &jpg->scan_info.back();
   bool is_interleaved = (scan_info->num_components > 1);
   int max_h_samp_factor = 1;
@@ -885,6 +887,16 @@ Status ProcessScan(const uint8_t* data, const size_t len,
   return true;
 }
 
+Status ProcessScan(const uint8_t* data, const size_t len,
+                   const std::vector<HuffmanTableEntry>& dc_huff_lut,
+                   const std::vector<HuffmanTableEntry>& ac_huff_lut,
+                   uint16_t scan_progression[kMaxComponents][kDCTBlockSize],
+                   bool is_progressive, size_t* pos, JPEGData* jpg) {
+  JXL_RETURN_IF_ERROR(ProcessSOS(data, len, pos, jpg));
+  return DecodeScanBody(data, len, dc_huff_lut, ac_huff_lut, scan_progression,
+                        is_progressive, pos, jpg);
+}
+
 // Changes the quant_idx field of the components to refer to the index of the
 // quant table in the jpg->quant array.
 Status FixupIndexes(JPEGData* jpg) {
@@ -924,8 +936,11 @@ size_t FindNextMarker(const uint8_t* data, const size_t len, size_t pos) {
 
 }  // namespace
 
-Status ReadJpeg(const uint8_t* data, const size_t len, JpegReadMode mode,
-                JPEGData* jpg) {
+namespace {
+
+// SOI check and parser state initialization, run once per stream.
+Status StartJpegParse(const uint8_t* data, const size_t len,
+                      JpegParserState* state, JPEGData* jpg) {
   size_t pos = 0;
   // Check SOI marker.
   JXL_JPEG_EXPECT_MARKER();
@@ -935,15 +950,23 @@ Status ReadJpeg(const uint8_t* data, const size_t len, JpegReadMode mode,
     return JXL_FAILURE("Did not find expected SOI marker, actual=%d", marker);
   }
   int lut_size = kMaxHuffmanTables * kJpegHuffmanLutSize;
-  std::vector<HuffmanTableEntry> dc_huff_lut(lut_size);
-  std::vector<HuffmanTableEntry> ac_huff_lut(lut_size);
-  bool found_sof = false;
-  bool found_sos = false;
-  bool found_dri = false;
-  uint16_t scan_progression[kMaxComponents][kDCTBlockSize] = {{0}};
-
+  state->dc_huff_lut.assign(lut_size, HuffmanTableEntry());
+  state->ac_huff_lut.assign(lut_size, HuffmanTableEntry());
+  state->pos = pos;
+  state->started = true;
   jpg->padding_bits.resize(0);
-  bool is_progressive = false;  // default
+  return true;
+}
+
+// Marker loop shared by ReadJpeg and the two-phase parse. With
+// stop_after_first_sos_header, returns right after the first SOS header
+// is parsed (scan_info filled, parser positioned at the entropy data);
+// the caller completes the parse with ReadJpegRest.
+Status ReadJpegMarkers(const uint8_t* data, const size_t len,
+                       JpegReadMode mode, JpegParserState* state,
+                       JPEGData* jpg, bool stop_after_first_sos_header) {
+  size_t& pos = state->pos;
+  int marker = 0;
   do {
     // Read next marker.
     size_t num_skipped = FindNextMarker(data, len, pos);
@@ -960,13 +983,13 @@ Status ReadJpeg(const uint8_t* data, const size_t len, JpegReadMode mode,
       case 0xc0:
       case 0xc1:
       case 0xc2:
-        is_progressive = (marker == 0xc2);
+        state->is_progressive = (marker == 0xc2);
         JXL_RETURN_IF_ERROR(ProcessSOF(data, len, mode, &pos, jpg));
-        found_sof = true;
+        state->found_sof = true;
         break;
       case 0xc4:
-        JXL_RETURN_IF_ERROR(
-            ProcessDHT(data, len, mode, &dc_huff_lut, &ac_huff_lut, &pos, jpg));
+        JXL_RETURN_IF_ERROR(ProcessDHT(data, len, mode, &state->dc_huff_lut,
+                                      &state->ac_huff_lut, &pos, jpg));
         break;
       case 0xd0:
       case 0xd1:
@@ -983,17 +1006,23 @@ Status ReadJpeg(const uint8_t* data, const size_t len, JpegReadMode mode,
         break;
       case 0xda:
         if (mode == JpegReadMode::kReadAll) {
-          JXL_RETURN_IF_ERROR(ProcessScan(data, len, dc_huff_lut, ac_huff_lut,
-                                          scan_progression, is_progressive,
-                                          &pos, jpg));
+          if (stop_after_first_sos_header && !state->found_sos) {
+            JXL_RETURN_IF_ERROR(ProcessSOS(data, len, &pos, jpg));
+            state->found_sos = true;
+            jpg->marker_order.push_back(marker);
+            return true;
+          }
+          JXL_RETURN_IF_ERROR(ProcessScan(
+              data, len, state->dc_huff_lut, state->ac_huff_lut,
+              state->scan_progression, state->is_progressive, &pos, jpg));
         }
-        found_sos = true;
+        state->found_sos = true;
         break;
       case 0xdb:
         JXL_RETURN_IF_ERROR(ProcessDQT(data, len, &pos, jpg));
         break;
       case 0xdd:
-        JXL_RETURN_IF_ERROR(ProcessDRI(data, len, &pos, &found_dri, jpg));
+        JXL_RETURN_IF_ERROR(ProcessDRI(data, len, &pos, &state->found_dri, jpg));
         break;
       case 0xe0:
       case 0xe1:
@@ -1025,22 +1054,30 @@ Status ReadJpeg(const uint8_t* data, const size_t len, JpegReadMode mode,
                            marker, pos, len);
     }
     jpg->marker_order.push_back(marker);
-    if (mode == JpegReadMode::kReadHeader && found_sof) {
+    if (mode == JpegReadMode::kReadHeader && state->found_sof) {
       break;
     }
   } while (marker != 0xd9);
+  return true;
+}
 
-  if (!found_sof) {
+// Post-loop checks and supplemental validation, identical to the tail of
+// the original ReadJpeg.
+Status FinishJpegParse(const uint8_t* data, const size_t len,
+                       JpegReadMode mode, JpegParserState* state,
+                       JPEGData* jpg) {
+  if (!state->found_sof) {
     return JXL_FAILURE("Missing SOF marker.");
   }
-  if (!found_sos) {
+  if (!state->found_sos) {
     return JXL_FAILURE("Missing SOS marker.");
   }
 
   // Supplemental checks.
   if (mode == JpegReadMode::kReadAll) {
-    if (pos < len) {
-      jpg->tail_data = std::vector<uint8_t>(data + pos, data + len);
+    if (state->pos < len) {
+      jpg->tail_data =
+          std::vector<uint8_t>(data + state->pos, data + len);
     }
     JXL_RETURN_IF_ERROR(FixupIndexes(jpg));
     if (jpg->huffman_code.empty()) {
@@ -1054,6 +1091,94 @@ Status ReadJpeg(const uint8_t* data, const size_t len, JpegReadMode mode,
     }
   }
   return true;
+}
+
+}  // namespace
+
+Status ReadJpeg(const uint8_t* data, const size_t len, JpegReadMode mode,
+                JPEGData* jpg) {
+  JpegParserState state;
+  JXL_RETURN_IF_ERROR(StartJpegParse(data, len, &state, jpg));
+  JXL_RETURN_IF_ERROR(
+      ReadJpegMarkers(data, len, mode, &state, jpg,
+                      /*stop_after_first_sos_header=*/false));
+  return FinishJpegParse(data, len, mode, &state, jpg);
+}
+
+Status ReadJpegHeaderPhase(const uint8_t* data, const size_t len,
+                           JpegParserState* state, JPEGData* jpg) {
+  JXL_RETURN_IF_ERROR(StartJpegParse(data, len, state, jpg));
+  JXL_RETURN_IF_ERROR(
+      ReadJpegMarkers(data, len, JpegReadMode::kReadAll, state, jpg,
+                      /*stop_after_first_sos_header=*/true));
+  if (!state->found_sos) {
+    // The marker loop reached EOI without a scan; report the same errors
+    // as ReadJpeg.
+    return FinishJpegParse(data, len, JpegReadMode::kReadAll, state, jpg);
+  }
+  return true;
+}
+
+Status ReadJpegRest(const uint8_t* data, const size_t len,
+                    JpegParserState* state, JPEGData* jpg) {
+  JXL_RETURN_IF_ERROR(DecodeScanBody(
+      data, len, state->dc_huff_lut, state->ac_huff_lut,
+      state->scan_progression, state->is_progressive, &state->pos, jpg));
+  JXL_RETURN_IF_ERROR(
+      ReadJpegMarkers(data, len, JpegReadMode::kReadAll, state, jpg,
+                      /*stop_after_first_sos_header=*/false));
+  return FinishJpegParse(data, len, JpegReadMode::kReadAll, state, jpg);
+}
+
+Status ScanJpegMarkers(const uint8_t* data, size_t len, JpegPrePass* out) {
+  *out = JpegPrePass();
+  if (len < 2 || data[0] != 0xff || data[1] != 0xd8) {
+    return JXL_FAILURE("Not JPEG");
+  }
+  size_t pos = 2;
+  bool in_scan = false;
+  while (true) {
+    pos += FindNextMarker(data, len, pos);
+    if (pos + 1 >= len) return true;  // truncated: leave incomplete
+    const int marker = data[pos + 1];
+    if (in_scan) {
+      if (marker >= 0xd0 && marker <= 0xd7) {
+        pos += 2;  // restart marker: part of the scan
+        continue;
+      }
+      in_scan = false;
+      if (marker != 0xd9) out->markers_after_first_scan = true;
+    }
+    if (marker == 0xd9) {
+      out->complete = true;
+      return true;
+    }
+    if (marker == 0xc0 || marker == 0xc1 || marker == 0xc2) {
+      if (out->sof_marker == 0) out->sof_marker = marker;
+    }
+    if (marker >= 0xd0 && marker <= 0xd7) {
+      pos += 2;  // RST outside a scan: no segment data
+      continue;
+    }
+    // All remaining markers ReadJpeg handles carry a length-prefixed
+    // segment. Anything else (repeated SOI, DNL, ...) is left incomplete
+    // so ReadJpeg produces the authoritative error.
+    const bool has_segment =
+        marker == 0xc0 || marker == 0xc1 || marker == 0xc2 ||
+        marker == 0xc4 || marker == 0xda || marker == 0xdb ||
+        marker == 0xdd || (marker >= 0xe0 && marker <= 0xef) ||
+        marker == 0xfe;
+    if (!has_segment) return true;
+    if (pos + 4 > len) return true;
+    const size_t seg_len = (static_cast<size_t>(data[pos + 2]) << 8) |
+                           static_cast<size_t>(data[pos + 3]);
+    if (seg_len < 2 || pos + 2 + seg_len > len) return true;
+    if (marker == 0xda) {
+      out->num_scans++;
+      in_scan = true;
+    }
+    pos += 2 + seg_len;
+  }
 }
 
 }  // namespace jpeg

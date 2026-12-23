@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output through a seekable output processor no longer retains a second
   copy of the compressed frame.
 
+### Fixed
+
+- encoder: with `JxlEncoderStoreJPEGMetadata`, the `jbrd` box now carries
+  the first frame's reconstruction data when multiple JPEG frames are
+  queued before output is processed; previously the last queued frame's
+  data overwrote it.
+
 ## [0.13.0] - 2026-11-11
 
 ### Security

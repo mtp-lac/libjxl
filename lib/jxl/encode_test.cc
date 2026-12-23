@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <ostream>
 #include <set>
@@ -41,8 +42,11 @@
 #include "lib/jxl/base/span.h"
 #include "lib/jxl/base/status.h"
 #include "lib/jxl/common.h"  // JXL_HIGH_PRECISION
+#include "lib/jxl/enc_frame.h"
 #include "lib/jxl/enc_params.h"
 #include "lib/jxl/encode_internal.h"
+#include "lib/jxl/jpeg/enc_jpeg_data_reader.h"
+#include "lib/jxl/jpeg/jpeg_data.h"
 #include "lib/jxl/modular/options.h"
 #include "lib/jxl/test_image.h"
 #include "lib/jxl/test_memory_manager.h"
@@ -2298,6 +2302,7 @@ enum class OutputSink {
 struct TranscodeOptions {
   int output_mode = 0;
   int group_order = 0;
+  int buffering = -1;
   bool store_metadata = true;
   OutputSink sink = OutputSink::kProcessOutput;
   JxlMemoryManager* memory_manager = nullptr;
@@ -2348,6 +2353,10 @@ std::vector<uint8_t> TranscodeJPEG(const std::vector<uint8_t>& orig,
             JxlEncoderFrameSettingsSetOption(
                 frame_settings, JXL_ENC_FRAME_SETTING_GROUP_ORDER,
                 options.group_order));
+  EXPECT_EQ(JXL_ENC_SUCCESS,
+            JxlEncoderFrameSettingsSetOption(
+                frame_settings, JXL_ENC_FRAME_SETTING_BUFFERING,
+                options.buffering));
   EXPECT_EQ(JXL_ENC_SUCCESS,
             JxlEncoderStoreJPEGMetadata(
                 enc.get(), options.store_metadata ? JXL_TRUE : JXL_FALSE));
@@ -2932,6 +2941,305 @@ TEST(EncodeTest, OneShotPixelOutputModeTest) {
   EXPECT_EQ(ReassembleCodestream(m2_dc), ReassembleCodestream(m0_dc));
   // The DC special frame adds exactly one jxlp box.
   EXPECT_EQ(CountJxlpBoxes(m2_dc), CountJxlpBoxes(m2) + 1);
+}
+
+// The two-phase parse (header phase + rest) must produce exactly the
+// same JPEGData as the one-shot ReadJpeg(kReadAll).
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegTwoPhaseParseEquivalenceTest) {
+  const char* fixtures[] = {
+      "jxl/flower/flower.png.im_q85_420.jpg",
+      "jxl/flower/flower.png.im_q85_420_progr.jpg",
+      "jxl/flower/flower.png.im_q85_420_R13B.jpg",
+      "jxl/flower/flower.png.im_q85_gray.jpg",
+      "jxl/jpeg_reconstruction/1x1_exif_xmp.jpg",
+      "jxl/jpeg_reconstruction/bicycles_restarts.jpg",
+  };
+  for (const char* fixture : fixtures) {
+    const std::vector<uint8_t> orig = jxl::test::ReadTestData(fixture);
+    jxl::jpeg::JPEGData jpg_full;
+    ASSERT_TRUE(jxl::jpeg::ReadJpeg(orig.data(), orig.size(),
+                                    jxl::jpeg::JpegReadMode::kReadAll,
+                                    &jpg_full))
+        << fixture;
+    jxl::jpeg::JPEGData jpg_two_phase;
+    jxl::jpeg::JpegParserState state;
+    ASSERT_TRUE(jxl::jpeg::ReadJpegHeaderPhase(orig.data(), orig.size(),
+                                               &state, &jpg_two_phase))
+        << fixture;
+    // Header phase must not have decoded any coefficients yet.
+    for (const auto& c : jpg_two_phase.components) {
+      EXPECT_TRUE(c.coeffs.empty()) << fixture;
+    }
+    ASSERT_TRUE(
+        jxl::jpeg::ReadJpegRest(orig.data(), orig.size(), &state, &jpg_two_phase))
+        << fixture;
+    EXPECT_EQ(jpg_full.width, jpg_two_phase.width) << fixture;
+    EXPECT_EQ(jpg_full.height, jpg_two_phase.height) << fixture;
+    EXPECT_EQ(jpg_full.marker_order, jpg_two_phase.marker_order) << fixture;
+    EXPECT_EQ(jpg_full.tail_data, jpg_two_phase.tail_data) << fixture;
+    EXPECT_EQ(jpg_full.padding_bits, jpg_two_phase.padding_bits) << fixture;
+    EXPECT_EQ(jpg_full.quant.size(), jpg_two_phase.quant.size()) << fixture;
+    EXPECT_EQ(jpg_full.huffman_code.size(), jpg_two_phase.huffman_code.size())
+        << fixture;
+    ASSERT_EQ(jpg_full.components.size(), jpg_two_phase.components.size())
+        << fixture;
+    for (size_t i = 0; i < jpg_full.components.size(); ++i) {
+      EXPECT_EQ(jpg_full.components[i].coeffs, jpg_two_phase.components[i].coeffs)
+          << fixture;
+      EXPECT_EQ(jpg_full.components[i].quant_idx,
+                jpg_two_phase.components[i].quant_idx)
+          << fixture;
+    }
+    ASSERT_EQ(jpg_full.scan_info.size(), jpg_two_phase.scan_info.size())
+        << fixture;
+    for (size_t i = 0; i < jpg_full.scan_info.size(); ++i) {
+      EXPECT_EQ(jpg_full.scan_info[i].reset_points,
+                jpg_two_phase.scan_info[i].reset_points)
+          << fixture;
+      EXPECT_EQ(jpg_full.scan_info[i].extra_zero_runs.size(),
+                jpg_two_phase.scan_info[i].extra_zero_runs.size())
+          << fixture;
+    }
+  }
+}
+
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegPrePassTest) {
+  const std::vector<uint8_t> seq =
+      jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_420.jpg");
+  jxl::jpeg::JpegPrePass prepass;
+  ASSERT_TRUE(jxl::jpeg::ScanJpegMarkers(seq.data(), seq.size(), &prepass));
+  EXPECT_TRUE(prepass.complete);
+  EXPECT_EQ(prepass.num_scans, 1);
+  EXPECT_EQ(prepass.sof_marker, 0xc0);
+  EXPECT_FALSE(prepass.markers_after_first_scan);
+
+  const std::vector<uint8_t> progr =
+      jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_420_progr.jpg");
+  ASSERT_TRUE(jxl::jpeg::ScanJpegMarkers(progr.data(), progr.size(), &prepass));
+  EXPECT_TRUE(prepass.complete);
+  EXPECT_GT(prepass.num_scans, 1);
+  EXPECT_EQ(prepass.sof_marker, 0xc2);
+  EXPECT_TRUE(prepass.markers_after_first_scan);
+
+  // Truncated stream: walk reports incomplete instead of failing.
+  std::vector<uint8_t> truncated(seq.begin(), seq.begin() + seq.size() / 2);
+  ASSERT_TRUE(
+      jxl::jpeg::ScanJpegMarkers(truncated.data(), truncated.size(), &prepass));
+  EXPECT_FALSE(prepass.complete);
+
+  // Not a JPEG at all.
+  const std::vector<uint8_t> garbage = {1, 2, 3, 4};
+  EXPECT_FALSE(
+      jxl::jpeg::ScanJpegMarkers(garbage.data(), garbage.size(), &prepass));
+}
+
+// JXL_NOINLINE: with ~15 call sites in JpegStreamingGateTest, inlining
+// this helper (and CanStreamJpegFrame) into the test body pushes its
+// stack frame past -Wframe-larger-than=5632 in CI builds.
+JXL_NOINLINE bool GateForJPEG(const std::vector<uint8_t>& jpeg,
+                              const jxl::CompressParams& cparams,
+                              bool store_metadata,
+                              size_t num_extra_channels = 0) {
+  // Heap-allocated: these structs are large enough that keeping them (plus
+  // the test body's own copies) on the stack trips -Wframe-larger-than.
+  auto prepass = std::make_unique<jxl::jpeg::JpegPrePass>();
+  EXPECT_TRUE(
+      jxl::jpeg::ScanJpegMarkers(jpeg.data(), jpeg.size(), prepass.get()));
+  auto jpeg_data = std::make_unique<jxl::jpeg::JPEGData>();
+  auto state = std::make_unique<jxl::jpeg::JpegParserState>();
+  EXPECT_TRUE(jxl::jpeg::ReadJpegHeaderPhase(jpeg.data(), jpeg.size(),
+                                             state.get(), jpeg_data.get()));
+  return jxl::CanStreamJpegFrame(cparams, jpeg_data->width, jpeg_data->height,
+                                 *jpeg_data, *prepass, state->is_progressive,
+                                 store_metadata, num_extra_channels);
+}
+
+// Scan-structure gate conditions, isolated by mutating the header
+// parse. Separate JXL_NOINLINE helper for the same frame-size reason
+// as GateForJPEG.
+JXL_NOINLINE void CheckGateScanStructure(const std::vector<uint8_t>& f420) {
+  auto prepass = std::make_unique<jxl::jpeg::JpegPrePass>();
+  ASSERT_TRUE(
+      jxl::jpeg::ScanJpegMarkers(f420.data(), f420.size(), prepass.get()));
+  auto jpeg_data = std::make_unique<jxl::jpeg::JPEGData>();
+  auto state = std::make_unique<jxl::jpeg::JpegParserState>();
+  ASSERT_TRUE(jxl::jpeg::ReadJpegHeaderPhase(f420.data(), f420.size(),
+                                             state.get(), jpeg_data.get()));
+  jxl::CompressParams cparams;
+  cparams.buffering = 2;
+  cparams.output_mode = 0;
+  auto gate = [&]() {
+    return jxl::CanStreamJpegFrame(cparams, jpeg_data->width,
+                                   jpeg_data->height, *jpeg_data, *prepass,
+                                   state->is_progressive,
+                                   /*store_jpeg_metadata=*/false, 0);
+  };
+  EXPECT_TRUE(gate());
+  jpeg_data->scan_info[0].num_components = 1;  // non-interleaved
+  EXPECT_FALSE(gate());
+  jpeg_data->scan_info[0].num_components = jpeg_data->components.size();
+  jpeg_data->scan_info[0].Ss = 1;  // partial scan
+  EXPECT_FALSE(gate());
+}
+
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegStreamingGateTest) {
+  const std::vector<uint8_t> f420 =
+      jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_420.jpg");
+  const std::vector<uint8_t> progr =
+      jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_420_progr.jpg");
+  const std::vector<uint8_t> cropped =
+      jxl::test::ReadTestData("jxl/flower/flower_cropped.jpg");
+  const std::vector<uint8_t> cmyk =
+      jxl::test::ReadTestData("jxl/flower/flower_small.cmyk.jpg");
+  const std::vector<uint8_t> tiny =
+      jxl::test::ReadTestData("jxl/jpeg_reconstruction/1x1_exif_xmp.jpg");
+
+  jxl::CompressParams cparams;
+  cparams.buffering = 2;
+  cparams.output_mode = 0;
+  EXPECT_TRUE(GateForJPEG(f420, cparams, /*store_metadata=*/false));
+  EXPECT_TRUE(GateForJPEG(f420, cparams, /*store_metadata=*/true));
+  EXPECT_TRUE(GateForJPEG(cropped, cparams, /*store_metadata=*/false));
+  EXPECT_FALSE(GateForJPEG(progr, cparams, /*store_metadata=*/false));
+  EXPECT_FALSE(GateForJPEG(cmyk, cparams, /*store_metadata=*/false));
+  EXPECT_FALSE(GateForJPEG(tiny, cparams, /*store_metadata=*/false));
+  EXPECT_FALSE(GateForJPEG(f420, cparams, /*store_metadata=*/false,
+                           /*num_extra_channels=*/1));
+
+  cparams.buffering = 0;
+  EXPECT_FALSE(GateForJPEG(f420, cparams, /*store_metadata=*/false));
+
+  // buffering=-1 (auto) does not stream JPEG transcoding: streaming
+  // is explicit opt-in (1/2/3) so default output stays one-shot.
+  cparams.buffering = -1;
+  EXPECT_FALSE(GateForJPEG(f420, cparams, /*store_metadata=*/false));
+
+  // buffering=1 requires a dimension above 2048.
+  cparams.buffering = 1;
+  EXPECT_TRUE(GateForJPEG(f420, cparams, /*store_metadata=*/false));
+  EXPECT_FALSE(GateForJPEG(cropped, cparams, /*store_metadata=*/false));
+
+  // Stored metadata falls back for streamed output modes.
+  cparams.buffering = 2;
+  cparams.output_mode = 1;
+  EXPECT_FALSE(GateForJPEG(f420, cparams, /*store_metadata=*/true));
+  EXPECT_TRUE(GateForJPEG(f420, cparams, /*store_metadata=*/false));
+  cparams.output_mode = 2;
+  EXPECT_FALSE(GateForJPEG(f420, cparams, /*store_metadata=*/true));
+  // buffering=3 resolves output mode -1 to 1.
+  cparams.buffering = 3;
+  cparams.output_mode = -1;
+  EXPECT_FALSE(GateForJPEG(f420, cparams, /*store_metadata=*/true));
+
+  CheckGateScanStructure(f420);
+}
+
+// The gate decision is recorded but band streaming is not enabled yet, so
+// buffering must not change output bytes or error timing.
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegBufferingFallbackIdentityTest) {
+  const char* fixtures[] = {
+      "jxl/flower/flower.png.im_q85_420.jpg",
+      "jxl/flower/flower.png.im_q85_420_progr.jpg",
+      "jxl/flower/flower_cropped.jpg",
+  };
+  for (const char* fixture : fixtures) {
+    const std::vector<uint8_t> orig = jxl::test::ReadTestData(fixture);
+    for (int output_mode : {0, 1, 2}) {
+      TranscodeOptions options;
+      options.output_mode = output_mode;
+      options.buffering = 0;
+      const std::vector<uint8_t> buffered = TranscodeJPEG(orig, options);
+      options.buffering = 2;
+      const std::vector<uint8_t> streamed = TranscodeJPEG(orig, options);
+      EXPECT_EQ(buffered, streamed) << fixture << " mode " << output_mode;
+      ExpectJPEGReconstruction(streamed, orig);
+    }
+  }
+}
+
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegAddErrorTimingTest) {
+  const std::vector<uint8_t> orig =
+      jxl::test::ReadTestData("jxl/flower/flower_cropped.jpg");
+  // Truncated mid-scan and mid-header inputs must fail at AddJPEGFrame,
+  // for gate-eligible shapes and fallback shapes alike.
+  for (size_t cut : {orig.size() / 2, size_t{100}}) {
+    for (int buffering : {0, 2}) {
+      JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+      ASSERT_NE(nullptr, enc.get());
+      JxlEncoderFrameSettings* frame_settings =
+          JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+      ASSERT_NE(nullptr, frame_settings);
+      EXPECT_EQ(JXL_ENC_SUCCESS,
+                JxlEncoderFrameSettingsSetOption(
+                    frame_settings, JXL_ENC_FRAME_SETTING_BUFFERING, buffering));
+      EXPECT_EQ(JXL_ENC_ERROR,
+                JxlEncoderAddJPEGFrame(frame_settings, orig.data(), cut))
+          << "cut=" << cut << " buffering=" << buffering;
+    }
+  }
+}
+
+// With two JPEG frames queued before any output is processed, the jbrd
+// box must carry the first frame's reconstruction data (the decoder's
+// JPEG reconstruction refers to the first frame), not the second's.
+JXL_TRANSCODE_JPEG_TEST(EncodeTest, JpegMultiFrameMetadataTest) {
+  const std::vector<uint8_t> orig1 =
+      jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_420.jpg");
+  const std::vector<uint8_t> orig2 =
+      jxl::test::ReadTestData("jxl/flower/flower.png.im_q85_444.jpg");
+  JxlEncoderPtr enc = JxlEncoderMake(nullptr);
+  ASSERT_NE(nullptr, enc.get());
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderStoreJPEGMetadata(enc.get(), JXL_TRUE));
+  JxlBasicInfo basic_info;
+  JxlEncoderInitBasicInfo(&basic_info);
+  basic_info.xsize = 2268;
+  basic_info.ysize = 1512;
+  basic_info.uses_original_profile = JXL_TRUE;
+  basic_info.have_animation = JXL_TRUE;
+  basic_info.animation.tps_numerator = 1;
+  basic_info.animation.tps_denominator = 1;
+  basic_info.animation.num_loops = 0;
+  EXPECT_EQ(JXL_ENC_SUCCESS, JxlEncoderSetBasicInfo(enc.get(), &basic_info));
+  const std::vector<uint8_t>* frames[] = {&orig1, &orig2};
+  for (size_t i = 0; i < 2; ++i) {
+    JxlEncoderFrameSettings* frame_settings =
+        JxlEncoderFrameSettingsCreate(enc.get(), nullptr);
+    ASSERT_NE(nullptr, frame_settings);
+    JxlFrameHeader frame_header;
+    JxlEncoderInitFrameHeader(&frame_header);
+    frame_header.duration = 1;
+    frame_header.is_last = (i == 1) ? JXL_TRUE : JXL_FALSE;
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderSetFrameHeader(frame_settings, &frame_header));
+    EXPECT_EQ(JXL_ENC_SUCCESS,
+              JxlEncoderAddJPEGFrame(frame_settings, frames[i]->data(),
+                                     frames[i]->size()));
+  }
+  JxlEncoderCloseInput(enc.get());
+  const std::vector<uint8_t> compressed =
+      CollectOutput(enc.get(), OutputSink::kAdapterSeekable);
+
+  // Exactly one jbrd box.
+  size_t num_jbrd = 0;
+  for (const BoxInfo& box : ParseBoxes(compressed)) {
+    if (box.type == "jbrd") num_jbrd++;
+  }
+  EXPECT_EQ(num_jbrd, 1u);
+
+  // The first frame reconstructs to the first JPEG, and both frames
+  // decode.
+  jxl::extras::JXLDecompressParams dparams;
+  jxl::test::DefaultAcceptedFormats(dparams);
+  std::vector<uint8_t> decoded_jpeg_bytes;
+  jxl::extras::PackedPixelFile ppf;
+  ASSERT_TRUE(DecodeImageJXL(compressed.data(), compressed.size(), dparams,
+                             nullptr, &ppf, &decoded_jpeg_bytes));
+  EXPECT_EQ(decoded_jpeg_bytes, orig1);
+  // Pixel decoding sees both frames.
+  jxl::extras::PackedPixelFile ppf_pixels;
+  ASSERT_TRUE(DecodeImageJXL(compressed.data(), compressed.size(), dparams,
+                             nullptr, &ppf_pixels, nullptr));
+  EXPECT_EQ(ppf_pixels.frames.size(), 2u);
 }
 
 TEST(EncodeTest, StripAlphaSetting) {

@@ -129,6 +129,9 @@ Status ParamsPostInit(CompressParams* p) {
   return true;
 }
 
+bool BufferingAllowsStreaming(const CompressParams& cparams, size_t xsize,
+                              size_t ysize);
+
 namespace {
 
 uint32_t GetGroupSizeShift(size_t xsize, size_t ysize,
@@ -821,6 +824,25 @@ void FindAvgIndexOfSumMaximum(const V* array, R* idx, V* sum) {
   *sum = maxval;
 }
 
+// Checks that every luma/chroma quant ratio of the transposed quant
+// tables in qt (3 * kDCTBlockSize entries in JXL channel order) fits the
+// fixed-point CfL ratio range. Shared by ComputeJPEGTranscodingData and
+// the JPEG streaming gate.
+Status CheckJpegQuantRatios(const int* qt) {
+  for (size_t c = 0; c < 3; c++) {
+    for (size_t coeffpos = 0; coeffpos < kDCTBlockSize; coeffpos++) {
+      int32_t ratio = (1 << kCFLFixedPointPrecision) *
+                      qt[kDCTBlockSize + coeffpos] /
+                      qt[kDCTBlockSize * c + coeffpos];
+      if (ratio > kCFLFixedPointRatioMax) {
+        return JXL_FAILURE(
+            "Ratio of two entries in a JPEG quantization table is too large");
+      }
+    }
+  }
+  return true;
+}
+
 Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
                                   const FrameHeader& frame_header,
                                   ThreadPool* pool,
@@ -879,6 +901,8 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
                                1.0f / dcquantization[1],
                                1.0f / dcquantization[2]};
 
+  JXL_RETURN_IF_ERROR(CheckJpegQuantRatios(qt.data()));
+
   // not transposed
   std::vector<int32_t> scaled_qtable(kDCTBlockSize * 3);
   for (size_t c = 0; c < 3; c++) {
@@ -888,10 +912,6 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
         int32_t ratio = (1 << kCFLFixedPointPrecision) *
                         qt[kDCTBlockSize + coeffpos] /
                         qt[kDCTBlockSize * c + coeffpos];
-        if (ratio > kCFLFixedPointRatioMax) {
-          return JXL_FAILURE(
-              "Ratio of two entries in a JPEG quantization table is too large");
-        }
         scaled_qtable[kDCTBlockSize * c + 8 * x + y] = ratio;
       }
     }
@@ -1854,30 +1874,7 @@ bool CanDoStreamingEncoding(const CompressParams& cparams,
                             const FrameInfo& frame_info,
                             const CodecMetadata& metadata,
                             const JxlEncoderChunkedFrameAdapter& frame_data) {
-  if (cparams.buffering == -1) {
-    if (cparams.speed_tier < SpeedTier::kTortoise) return false;
-    if (cparams.speed_tier < SpeedTier::kSquirrel &&
-        cparams.butteraugli_distance > 0.5f) {
-      return false;
-    }
-    if (cparams.speed_tier == SpeedTier::kSquirrel &&
-        cparams.butteraugli_distance >= 3.f) {
-      return false;
-    }
-  }
-  if (cparams.buffering == 0) {
-    return false;
-  }
-  if (cparams.buffering == 1 && frame_data.xsize <= 2048 &&
-      frame_data.ysize <= 2048) {
-    return false;
-  }
-
-  // Random heuristic: disable streaming for frames with less than 8 groups.
-  // (too little speed benefit, too much compression penalty)
-  // Can change this but have to make sure numgroups > 1, because the streaming
-  // path assumes that.
-  if (NumGroupsForFrame(frame_data.xsize, frame_data.ysize, cparams) <= 8) {
+  if (!BufferingAllowsStreaming(cparams, frame_data.xsize, frame_data.ysize)) {
     return false;
   }
   if (frame_data.IsJPEG()) {
@@ -1920,6 +1917,7 @@ bool CanDoStreamingEncoding(const CompressParams& cparams,
   }
   return true;
 }
+
 
 Status ComputePermutationForStreaming(size_t xsize, size_t ysize,
                                       size_t group_size, size_t num_passes,
@@ -2478,6 +2476,151 @@ Status EncodeFrameOneShot(JxlMemoryManager* memory_manager,
 }
 
 }  // namespace
+
+// Buffering-mode conditions shared by pixel streaming and JPEG band
+// streaming: the buffering setting must allow streaming, and the frame
+// must have enough groups for streaming to pay off.
+bool BufferingAllowsStreaming(const CompressParams& cparams, size_t xsize,
+                              size_t ysize) {
+  if (cparams.buffering == -1) {
+    if (cparams.speed_tier < SpeedTier::kTortoise) return false;
+    if (cparams.speed_tier < SpeedTier::kSquirrel &&
+        cparams.butteraugli_distance > 0.5f) {
+      return false;
+    }
+    if (cparams.speed_tier == SpeedTier::kSquirrel &&
+        cparams.butteraugli_distance >= 3.f) {
+      return false;
+    }
+  }
+  if (cparams.buffering == 0) {
+    return false;
+  }
+  if (cparams.buffering == 1 && xsize <= 2048 && ysize <= 2048) {
+    return false;
+  }
+
+  // Random heuristic: disable streaming for frames with less than 8 groups.
+  // (too little speed benefit, too much compression penalty)
+  // Can change this but have to make sure numgroups > 1, because the streaming
+  // path assumes that.
+  if (NumGroupsForFrame(xsize, ysize, cparams) <= 8) {
+    return false;
+  }
+  return true;
+}
+
+// Builds the transposed quant tables from a header-phase JPEGData (whose
+// component quant_idx fields still hold DQT table ids, not indexes into
+// jpeg_data.quant) and checks the CfL quant ratios.
+bool JpegQuantRatiosOk(const jpeg::JPEGData& jpeg_data) {
+  ColorTransform color_transform;
+  if (!jpeg::SetColorTransformFromJpegData(jpeg_data, &color_transform)) {
+    return false;
+  }
+  auto jpeg_c_map =
+      JpegOrder(color_transform, jpeg_data.components.size() == 1);
+  std::vector<int> qt(kDCTBlockSize * 3, 0);
+  for (size_t c = 0; c < 3; c++) {
+    size_t jpeg_c = jpeg_c_map[c];
+    const jpeg::JPEGQuantTable* table = nullptr;
+    for (const auto& q : jpeg_data.quant) {
+      if (q.index == jpeg_data.components[jpeg_c].quant_idx) {
+        table = &q;
+        break;
+      }
+    }
+    if (table == nullptr) return false;
+    for (size_t y = 0; y < 8; y++) {
+      for (size_t x = 0; x < 8; x++) {
+        // JPEG XL transposes the DCT, JPEG doesn't.
+        qt[kDCTBlockSize * c + 8 * x + y] = table->values[8 * y + x];
+      }
+    }
+  }
+  return CheckJpegQuantRatios(qt.data());
+}
+
+bool CanStreamJpegFrame(const CompressParams& cparams, size_t xsize,
+                        size_t ysize, const jpeg::JPEGData& jpeg_data,
+                        const jpeg::JpegPrePass& prepass, bool is_progressive,
+                        bool store_jpeg_metadata,
+                        size_t num_extra_channels) {
+  // Resolve auto settings (resampling, ...) the same way EncodeFrame
+  // does, so the checks below see effective values.
+  CompressParams resolved = cparams;
+  if (!ParamsPostInit(&resolved)) {
+    return false;
+  }
+  const CompressParams& cparams_resolved = resolved;
+  // JPEG transcoding streams only on an explicit buffering request:
+  // with buffering=-1 (auto) the one-shot path is used, so default
+  // transcode output stays byte-identical to the non-streaming
+  // encoder. Unlike pixel frames, streaming changes JPEG transcode
+  // output size (per-DC-group entropy clustering), so auto-streaming
+  // it would silently change default output.
+  if (cparams_resolved.buffering < 0) {
+    return false;
+  }
+  if (!BufferingAllowsStreaming(cparams_resolved, xsize, ysize)) {
+    return false;
+  }
+  // Same frame-level exclusions as the pixel streaming path (the XYB
+  // colour-transform exclusion does not apply: JPEG frames use kYCbCr).
+  if (cparams_resolved.noise == Override::kOn || cparams_resolved.patches == Override::kOn) {
+    return false;
+  }
+  // progressive_dc -1 (auto) resolves to 0 in EncodeFrame.
+  if (cparams_resolved.progressive_dc > 0) {
+    return false;
+  }
+  if (cparams_resolved.custom_progressive_mode ||
+      cparams_resolved.qprogressive_mode == Override::kOn ||
+      cparams_resolved.progressive_mode == Override::kOn) {
+    return false;
+  }
+  if (cparams_resolved.resampling != 1 || cparams_resolved.ec_resampling != 1) {
+    return false;
+  }
+  if (cparams_resolved.lossy_palette || cparams_resolved.max_error_mode) {
+    return false;
+  }
+  if (num_extra_channels > 0) {
+    return false;
+  }
+  // Scan structure: exactly one interleaved sequential scan, with no
+  // markers after it (so the header-phase parse already saw every header
+  // segment the full parse would).
+  if (!prepass.complete || prepass.num_scans != 1 ||
+      prepass.markers_after_first_scan || is_progressive) {
+    return false;
+  }
+  if (jpeg_data.scan_info.size() != 1) {
+    return false;
+  }
+  const jpeg::JPEGScanInfo& scan = jpeg_data.scan_info[0];
+  if (scan.num_components != jpeg_data.components.size() || scan.Ss != 0 ||
+      scan.Se != 63 || scan.Ah != 0 || scan.Al != 0) {
+    return false;
+  }
+  YCbCrChromaSubsampling chroma_subsampling;
+  if (!jpeg::SetChromaSubsamplingFromJpegData(jpeg_data,
+                                              &chroma_subsampling)) {
+    return false;
+  }
+  if (!JpegQuantRatiosOk(jpeg_data)) {
+    return false;
+  }
+  // Reconstruction data can only be serialized after EOI; with streamed
+  // output (modes 1/2) sections flow before that, so metadata storage
+  // falls back to one-shot encoding.
+  int output_mode = cparams_resolved.output_mode;
+  if (output_mode < 0) output_mode = (cparams_resolved.buffering == 3 ? 1 : 0);
+  if (store_jpeg_metadata && output_mode != 0) {
+    return false;
+  }
+  return true;
+}
 
 std::vector<CompressParams> TectonicPlateSettingsLessPalette(
     const CompressParams& cparams_orig) {
