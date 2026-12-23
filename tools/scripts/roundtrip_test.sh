@@ -125,6 +125,11 @@ main() {
   roundtrip_test "jxl/flower/flower_small.rgb.depth8.ppm" \
 		 "-e 1 -d 0.0 --streaming_input --streaming_output" 0.0
   roundtrip_test "jxl/flower/flower_cropped.jpg" "-e 1" 0.0
+  roundtrip_test "jxl/flower/flower_cropped.jpg" \
+		 "-e 1 --output_mode=1 --streaming_output" 0.0
+  roundtrip_test "jxl/flower/flower_cropped.jpg" \
+		 "-e 1 --output_mode=2 --streaming_output" 0.0
+  roundtrip_test "jxl/flower/flower_cropped.jpg" "-e 1 --output_mode=2" 0.0
 
   roundtrip_test "jxl/flower/flower.png" "-e 6" 0.02
 

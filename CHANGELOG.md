@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- encoder: `JXL_ENC_FRAME_SETTING_OUTPUT_MODE` 1 and 2 now apply to one-shot
+  frames, including JPEG frames added with `JxlEncoderAddJPEGFrame`. Mode 1
+  writes the exact TOC without seeking or padding (byte-identical to mode 0);
+  mode 2 writes the frame header, TOC, and each section as separate `jxlp`
+  boxes instead of wrapping the whole frame in a single box. This removes
+  the full-frame output copy previously made for such frames, so streamed
+  output through a seekable output processor no longer retains a second
+  copy of the compressed frame.
+
 ## [0.13.0] - 2026-11-11
 
 ### Security

@@ -2099,6 +2099,22 @@ StatusOr<std::unique_ptr<BitWriter>> OutputAcGlobal(
   return writer;
 }
 
+// Writes one jxlp box wrapping `data`. The box header is 12 bytes (8-byte
+// box header + 4-byte counter) for payloads below the large-box threshold,
+// which the frame index box accounting in encode.cc relies on.
+Status WriteJxlpBox(JxlEncoderOutputProcessorWrapper* output_processor,
+                    uint32_t counter, bool is_last,
+                    Span<const uint8_t> data) {
+  uint8_t hdr[kLargeBoxHeaderSize + 4];
+  const size_t hdr_size =
+      WriteBoxHeader(MakeBoxType("jxlp"), 4 + data.size(),
+                     /*unbounded=*/false, /*force_large_box=*/false, hdr);
+  StoreBE32(counter | (is_last ? 0x80000000u : 0u), hdr + hdr_size);
+  JXL_RETURN_IF_ERROR(
+      AppendData(*output_processor, Span<const uint8_t>(hdr, hdr_size + 4)));
+  return AppendData(*output_processor, data);
+}
+
 JXL_NOINLINE Status EncodeFrameStreaming(
     JxlMemoryManager* memory_manager, const CompressParams& cparams,
     const FrameInfo& frame_info, const CodecMetadata* metadata,
@@ -2165,14 +2181,7 @@ JXL_NOINLINE Status EncodeFrameStreaming(
 
   auto write_jxlp = [&](uint32_t counter, bool is_last,
                         Span<const uint8_t> data) -> Status {
-    uint8_t hdr[kLargeBoxHeaderSize + 4];
-    const size_t hdr_size =
-        WriteBoxHeader(MakeBoxType("jxlp"), 4 + data.size(),
-                       /*unbounded=*/false, /*force_large_box=*/false, hdr);
-    StoreBE32(counter | (is_last ? 0x80000000u : 0u), hdr + hdr_size);
-    JXL_RETURN_IF_ERROR(
-        AppendData(*output_processor, Span<const uint8_t>(hdr, hdr_size + 4)));
-    return AppendData(*output_processor, data);
+    return WriteJxlpBox(output_processor, counter, is_last, data);
   };
 
   const uint32_t jxlp_base = jxlp_counter ? *jxlp_counter : 0;
@@ -2368,7 +2377,7 @@ Status EncodeFrameOneShot(JxlMemoryManager* memory_manager,
                           JxlEncoderChunkedFrameAdapter& frame_data,
                           const JxlCmsInterface& cms, ThreadPool* pool,
                           JxlEncoderOutputProcessorWrapper* output_processor,
-                          AuxOut* aux_out) {
+                          AuxOut* aux_out, uint32_t* jxlp_counter) {
   auto enc_state = jxl::make_unique<PassesEncoderState>(memory_manager);
   SetProgressiveMode(cparams, &enc_state->progressive_splitter);
   FrameHeader frame_header(metadata);
@@ -2391,10 +2400,6 @@ Status EncodeFrameOneShot(JxlMemoryManager* memory_manager,
       frame_data.xsize, frame_data.ysize, cms, pool, frame_header, *enc_modular,
       *enc_state, &group_codes, aux_out));
 
-  BitWriter writer{memory_manager};
-  JXL_RETURN_IF_ERROR(writer.AppendByteAligned(enc_state->special_frames));
-  JXL_RETURN_IF_ERROR(WriteFrameHeader(frame_header, &writer, aux_out));
-
   std::vector<coeff_order_t> permutation;
   JXL_RETURN_IF_ERROR(PermuteGroups(cparams, enc_state->shared.frame_dim,
                                     num_passes, frame_info.dc_level,
@@ -2406,13 +2411,69 @@ Status EncodeFrameOneShot(JxlMemoryManager* memory_manager,
     JXL_ENSURE(bw->BitsWritten() % kBitsPerByte == 0);
     group_sizes.push_back(bw->BitsWritten() / kBitsPerByte);
   }
+  JXL_ENSURE(!group_codes.empty());
+
+  const bool ooo = (cparams.output_mode == 2 && jxlp_counter != nullptr);
+  if (!ooo) {
+    // Output modes 0 and 1 (and mode 2 without a jxlp counter, e.g.
+    // internal ImageBundle encodes): all section sizes are known, so write
+    // the header and TOC followed by each section. This is byte-identical
+    // to the previous single-buffer output; mode 1 needs no TOC reservation
+    // or padding because the sizes are exact, and the group order
+    // permutation is honored.
+    BitWriter writer{memory_manager};
+    JXL_RETURN_IF_ERROR(writer.AppendByteAligned(enc_state->special_frames));
+    JXL_RETURN_IF_ERROR(WriteFrameHeader(frame_header, &writer, aux_out));
+    JXL_RETURN_IF_ERROR(WriteTocPermutation(permutation, &writer, aux_out));
+    JXL_RETURN_IF_ERROR(WriteTocSizes(group_sizes, &writer, aux_out));
+    JXL_RETURN_IF_ERROR(
+        AppendData(*output_processor, std::move(writer).TakeBytes()));
+    for (auto& bw : group_codes) {
+      JXL_RETURN_IF_ERROR(
+          AppendData(*output_processor, std::move(*bw).TakeBytes()));
+    }
+    return true;
+  }
+
+  // Output mode 2: one jxlp box per codestream part, with counters in
+  // codestream order: special frames (if any), frame header and TOC
+  // permutation, TOC sizes, then each section. The TOC box can be written
+  // immediately because one-shot encoding knows all section sizes upfront.
+  uint32_t counter = *jxlp_counter;
+  for (auto& special_frame : enc_state->special_frames) {
+    PaddedBytes bytes = std::move(*special_frame).TakeBytes();
+    JXL_RETURN_IF_ERROR(WriteJxlpBox(output_processor, counter++,
+                                     /*is_last=*/false,
+                                     Span<const uint8_t>(bytes.data(),
+                                                         bytes.size())));
+  }
+  BitWriter writer{memory_manager};
+  JXL_RETURN_IF_ERROR(WriteFrameHeader(frame_header, &writer, aux_out));
   JXL_RETURN_IF_ERROR(WriteTocPermutation(permutation, &writer, aux_out));
-  JXL_RETURN_IF_ERROR(WriteTocSizes(group_sizes, &writer, aux_out));
-
-  JXL_RETURN_IF_ERROR(writer.AppendByteAligned(group_codes));
-  PaddedBytes frame_bytes = std::move(writer).TakeBytes();
-  JXL_RETURN_IF_ERROR(AppendData(*output_processor, frame_bytes));
-
+  {
+    PaddedBytes bytes = std::move(writer).TakeBytes();
+    JXL_RETURN_IF_ERROR(WriteJxlpBox(output_processor, counter++,
+                                     /*is_last=*/false,
+                                     Span<const uint8_t>(bytes.data(),
+                                                         bytes.size())));
+  }
+  BitWriter toc_writer{memory_manager};
+  JXL_RETURN_IF_ERROR(WriteTocSizes(group_sizes, &toc_writer, aux_out));
+  {
+    PaddedBytes bytes = std::move(toc_writer).TakeBytes();
+    JXL_RETURN_IF_ERROR(WriteJxlpBox(output_processor, counter++,
+                                     /*is_last=*/false,
+                                     Span<const uint8_t>(bytes.data(),
+                                                         bytes.size())));
+  }
+  for (size_t i = 0; i < group_codes.size(); ++i) {
+    const bool is_last = (i + 1 == group_codes.size()) && frame_info.is_last;
+    PaddedBytes bytes = std::move(*group_codes[i]).TakeBytes();
+    JXL_RETURN_IF_ERROR(WriteJxlpBox(output_processor, counter++, is_last,
+                                     Span<const uint8_t>(bytes.data(),
+                                                         bytes.size())));
+  }
+  *jxlp_counter = counter;
   return true;
 }
 
@@ -2757,13 +2818,9 @@ Status EncodeFrame(JxlMemoryManager* memory_manager,
                                 frame_data, cms, pool, output_processor,
                                 aux_out, jxlp_counter);
   } else {
-    if (cparams.output_mode == 2 && jxlp_counter != nullptr) {
-      // Leave a 12-byte gap for the jxlp box header; encode.cc fills it in.
-      JXL_RETURN_IF_ERROR(
-          output_processor->Seek(output_processor->CurrentPosition() + 12));
-    }
     return EncodeFrameOneShot(memory_manager, cparams, frame_info, metadata,
-                              frame_data, cms, pool, output_processor, aux_out);
+                              frame_data, cms, pool, output_processor, aux_out,
+                              jxlp_counter);
   }
 }
 
