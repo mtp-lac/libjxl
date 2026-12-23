@@ -843,46 +843,28 @@ Status CheckJpegQuantRatios(const int* qt) {
   return true;
 }
 
-Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
-                                  const FrameHeader& frame_header,
-                                  ThreadPool* pool,
-                                  ModularFrameEncoder* enc_modular,
-                                  PassesEncoderState* enc_state) {
+// Computes the frame-global JPEG transcoding state: quant table
+// conversion, dequant matrices, quantizer, and the DC thresholds / block
+// context map derived from the luma DC histogram. Runs once per frame;
+// per-patch conversion reuses the result.
+Status ComputeJpegTranscodeGlobals(const jpeg::JPEGData& jpeg_data,
+                                   const FrameHeader& frame_header,
+                                   ModularFrameEncoder* enc_modular,
+                                   PassesEncoderState* enc_state,
+                                   JpegTranscodeGlobals* globals) {
   PassesSharedState& shared = enc_state->shared;
   JxlMemoryManager* memory_manager = enc_state->memory_manager();
-  const FrameDimensions& frame_dim = shared.frame_dim;
-
-  const size_t xsize = frame_dim.xsize_padded;
-  const size_t ysize = frame_dim.ysize_padded;
-  const size_t xsize_blocks = frame_dim.xsize_blocks;
-  const size_t ysize_blocks = frame_dim.ysize_blocks;
-
-  // no-op chroma from luma
-  JXL_ASSIGN_OR_RETURN(shared.cmap, ColorCorrelationMap::Create(
-                                        memory_manager, xsize, ysize, false));
-  shared.ac_strategy.FillDCT8();
-  FillImage(static_cast<uint8_t>(0), &shared.epf_sharpness);
-
-  enc_state->coeffs.clear();
-  while (enc_state->coeffs.size() < enc_state->passes.size()) {
-    JXL_ASSIGN_OR_RETURN(
-        std::unique_ptr<ACImageT<int32_t>> coeffs,
-        ACImageT<int32_t>::Make(memory_manager, kGroupDim * kGroupDim,
-                                frame_dim.num_groups));
-    enc_state->coeffs.emplace_back(std::move(coeffs));
-  }
 
   // convert JPEG quantization table to a Quantizer object
   float dcquantization[3];
   std::vector<QuantEncoding> qe(kNumQuantTables, QuantEncoding::Library<0>());
 
-  auto jpeg_c_map =
+  globals->jpeg_c_map =
       JpegOrder(frame_header.color_transform, jpeg_data.components.size() == 1);
 
   std::vector<int> qt(kDCTBlockSize * 3);
-  std::array<int32_t, 3> qt_dc;
   for (size_t c = 0; c < 3; c++) {
-    size_t jpeg_c = jpeg_c_map[c];
+    size_t jpeg_c = globals->jpeg_c_map[c];
     const int32_t* quant =
         jpeg_data.quant[jpeg_data.components[jpeg_c].quant_idx].values.data();
 
@@ -893,18 +875,18 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
         qt[kDCTBlockSize * c + 8 * x + y] = quant[8 * y + x];
       }
     }
-    qt_dc[c] = qt[kDCTBlockSize * c];
+    globals->qt_dc[c] = qt[kDCTBlockSize * c];
   }
   JXL_RETURN_IF_ERROR(DequantMatricesSetCustomDC(
       memory_manager, &shared.matrices, dcquantization));
-  float dcquantization_r[3] = {1.0f / dcquantization[0],
-                               1.0f / dcquantization[1],
-                               1.0f / dcquantization[2]};
+  for (size_t c = 0; c < 3; c++) {
+    globals->dcquantization_r[c] = 1.0f / dcquantization[c];
+  }
 
   JXL_RETURN_IF_ERROR(CheckJpegQuantRatios(qt.data()));
 
   // not transposed
-  std::vector<int32_t> scaled_qtable(kDCTBlockSize * 3);
+  globals->scaled_qtable.assign(kDCTBlockSize * 3, 0);
   for (size_t c = 0; c < 3; c++) {
     for (size_t y = 0; y < 8; y++) {
       for (size_t x = 0; x < 8; x++) {
@@ -912,11 +894,12 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
         int32_t ratio = (1 << kCFLFixedPointPrecision) *
                         qt[kDCTBlockSize + coeffpos] /
                         qt[kDCTBlockSize * c + coeffpos];
-        scaled_qtable[kDCTBlockSize * c + 8 * x + y] = ratio;
+        globals->scaled_qtable[kDCTBlockSize * c + 8 * x + y] = ratio;
       }
     }
   }
 
+  const int qt_ac_sum = qt[1] + qt[2] + qt[3] + qt[4] + qt[5];
   qe[static_cast<size_t>(AcStrategyType::DCT)] =
       QuantEncoding::RAW(std::move(qt));
   JXL_RETURN_IF_ERROR(
@@ -927,21 +910,148 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
   // Recompute MulDC() and InvMulDC().
   shared.quantizer.RecomputeFromGlobalScale();
 
+  globals->dc_zero = (frame_header.color_transform == ColorTransform::kYCbCr);
+  globals->use_cfl = frame_header.chroma_subsampling.Is444() &&
+                     enc_state->cparams.force_cfl_jpeg_recompression &&
+                     jpeg_data.components.size() == 3;
+
+  // DC thresholds from the whole-image luma DC histogram.
+  // JPEG DC is from -1024 to 1023.
+  const jpeg::JPEGComponent& luma =
+      jpeg_data.components[globals->jpeg_c_map[1]];
+  std::vector<size_t> dc_counts(2048, 0);
+  size_t total_dc = 0;
+  for (size_t by = 0; by < luma.height_in_blocks; ++by) {
+    const int16_t* row =
+        luma.coeffs.data() + by * luma.width_in_blocks * kDCTBlockSize;
+    for (size_t bx = 0; bx < luma.width_in_blocks; ++bx) {
+      int idc = row[bx * kDCTBlockSize];
+      if (!globals->dc_zero) {
+        idc += 1024 / globals->qt_dc[1];
+      }
+      dc_counts[std::min<uint32_t>(idc + 1024, 2047)]++;
+      total_dc++;
+    }
+  }
+
+  auto& dct = shared.block_ctx_map.dc_thresholds;
+  auto& num_dc_ctxs = shared.block_ctx_map.num_dc_ctxs;
+
+  for (size_t i = 0; i < 3; i++) {
+    dct[i].clear();
+  }
+  // use more contexts for larger and higher quality images
+  int num_thresholds = CeilLog2Nonzero(total_dc) -
+                       CeilLog2Nonzero(static_cast<unsigned>(qt_ac_sum)) - 7;
+  // up to 8 buckets, based on luma only
+  num_thresholds = jxl::Clamp1(num_thresholds, 1, 7);
+  size_t cumsum = 0;
+  size_t cut = total_dc / (num_thresholds + 1);
+  for (int j = 0; j < 2048; j++) {
+    cumsum += dc_counts[j];
+    if (cumsum > cut) {
+      dct[1].push_back(j - 1025);
+      cut = total_dc * (dct[1].size() + 1) / (num_thresholds + 1);
+    }
+  }
+  num_dc_ctxs = dct[1].size() + 1;
+
+  auto& ctx_map = shared.block_ctx_map.ctx_map;
+  ctx_map.clear();
+  ctx_map.resize(3 * kNumOrders * num_dc_ctxs, 0);
+
+  for (size_t i = 0; i < num_dc_ctxs; i++) {
+    // luma: one context per luma DC bucket
+    ctx_map[i] = i;
+    if (jpeg_data.components.size() == 1) {
+      // grayscale -> one context for all chroma
+      ctx_map[kNumOrders * num_dc_ctxs + i] =
+          ctx_map[2 * kNumOrders * num_dc_ctxs + i] = num_dc_ctxs;
+    } else {
+      // color -> multiple contexts per chroma component
+      ctx_map[kNumOrders * num_dc_ctxs + i] = num_dc_ctxs + i / 2;
+      ctx_map[2 * kNumOrders * num_dc_ctxs + i] =
+          num_dc_ctxs + (num_dc_ctxs - 1) / 2 + 1 + i / 2;
+    }
+  }
+  shared.block_ctx_map.num_ctxs =
+      *std::max_element(ctx_map.begin(), ctx_map.end()) + 1;
+
+  JXL_ENSURE(shared.block_ctx_map.num_ctxs <= 16);
+  return true;
+}
+
+// Read access to JPEG coefficients by JXL channel and component block row,
+// in global (whole-frame) block coordinates. The full-frame implementation
+// below wraps a parsed JPEGData; band-streamed decoding will provide a
+// band-backed implementation with the same interface.
+struct JpegCoeffAccessor {
+  virtual ~JpegCoeffAccessor() = default;
+  virtual const int16_t* BlockRow(size_t channel,
+                                  size_t comp_block_y) const = 0;
+};
+
+struct FullFrameJpegAccessor : public JpegCoeffAccessor {
+  FullFrameJpegAccessor(const jpeg::JPEGData& jpeg_data,
+                        const std::array<int, 3>& jpeg_c_map)
+      : jpeg_data(jpeg_data), jpeg_c_map(jpeg_c_map) {}
+  const int16_t* BlockRow(size_t channel, size_t comp_block_y) const override {
+    const jpeg::JPEGComponent& comp = jpeg_data.components[jpeg_c_map[channel]];
+    return comp.coeffs.data() +
+           comp.width_in_blocks * kDCTBlockSize * comp_block_y;
+  }
+  const jpeg::JPEGData& jpeg_data;
+  const std::array<int, 3>& jpeg_c_map;
+};
+
+// Converts the JPEG coefficients of one patch (the frame_dim-sized region
+// at global block origin (patch_bx0, patch_by0)) into enc_state: AC
+// coefficients, DC image, chroma-from-luma maps, and the patch's DC /
+// AC-metadata modular streams. Block coordinates passed to
+// SplitACCoefficients and used for CfL tile indexing are global, so a
+// patch produces the same coefficients as the corresponding region of a
+// whole-frame conversion.
+Status ConvertJpegPatch(const jpeg::JPEGData& jpeg_data,
+                        const JpegCoeffAccessor& accessor,
+                        const FrameHeader& frame_header, size_t patch_bx0,
+                        size_t patch_by0, ThreadPool* pool,
+                        ModularFrameEncoder* enc_modular,
+                        PassesEncoderState* enc_state,
+                        const JpegTranscodeGlobals& globals) {
+  PassesSharedState& shared = enc_state->shared;
+  JxlMemoryManager* memory_manager = enc_state->memory_manager();
+  const FrameDimensions& frame_dim = shared.frame_dim;
+  const FrameDimensions full_frame_dim = frame_header.ToFrameDimensions();
+
+  const size_t xsize = frame_dim.xsize_padded;
+  const size_t ysize = frame_dim.ysize_padded;
+  const size_t xsize_blocks = frame_dim.xsize_blocks;
+  const size_t ysize_blocks = frame_dim.ysize_blocks;
+  const size_t tile_x0 = patch_bx0 / kColorTileDimInBlocks;
+  const size_t tile_y0 = patch_by0 / kColorTileDimInBlocks;
+  JXL_ENSURE(tile_x0 * kColorTileDimInBlocks == patch_bx0);
+  JXL_ENSURE(tile_y0 * kColorTileDimInBlocks == patch_by0);
+
+  // no-op chroma from luma
+  JXL_ASSIGN_OR_RETURN(shared.cmap, ColorCorrelationMap::Create(
+                                        memory_manager, xsize, ysize, false));
+  shared.ac_strategy.FillDCT8();
+  FillImage(static_cast<uint8_t>(0), &shared.epf_sharpness);
   // Per-block dequant scaling should be 1.
   FillImage(static_cast<int32_t>(shared.quantizer.InvGlobalScale()),
             &shared.raw_quant_field);
 
-  auto jpeg_row = [&](size_t c, size_t y) {
-    return jpeg_data.components[jpeg_c_map[c]].coeffs.data() +
-           jpeg_data.components[jpeg_c_map[c]].width_in_blocks * kDCTBlockSize *
-               y;
-  };
+  enc_state->coeffs.clear();
+  while (enc_state->coeffs.size() < enc_state->passes.size()) {
+    JXL_ASSIGN_OR_RETURN(
+        std::unique_ptr<ACImageT<int32_t>> coeffs,
+        ACImageT<int32_t>::Make(memory_manager, kGroupDim * kGroupDim,
+                                frame_dim.num_groups));
+    enc_state->coeffs.emplace_back(std::move(coeffs));
+  }
 
-  bool DCzero = (frame_header.color_transform == ColorTransform::kYCbCr);
   // Compute chroma-from-luma for AC (doesn't seem to be useful for DC)
-  if (frame_header.chroma_subsampling.Is444() &&
-      enc_state->cparams.force_cfl_jpeg_recompression &&
-      jpeg_data.components.size() == 3) {
+  if (globals.use_cfl) {
     for (size_t c : {0, 2}) {
       ImageSB* map = (c == 0 ? &shared.cmap.ytox_map : &shared.cmap.ytob_map);
       const float kScale = kDefaultColorFactor;
@@ -957,23 +1067,23 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
         size_t ty = task;
         int8_t* JXL_RESTRICT row_out = map->Row(ty);
         for (size_t tx = 0; tx < map->xsize(); ++tx) {
-          const size_t y0 = ty * kColorTileDimInBlocks;
-          const size_t x0 = tx * kColorTileDimInBlocks;
-          const size_t y1 = std::min(frame_dim.ysize_blocks,
-                                     (ty + 1) * kColorTileDimInBlocks);
-          const size_t x1 = std::min(frame_dim.xsize_blocks,
-                                     (tx + 1) * kColorTileDimInBlocks);
+          const size_t y0 = (tile_y0 + ty) * kColorTileDimInBlocks;
+          const size_t x0 = (tile_x0 + tx) * kColorTileDimInBlocks;
+          const size_t y1 = std::min(full_frame_dim.ysize_blocks,
+                                     (tile_y0 + ty + 1) * kColorTileDimInBlocks);
+          const size_t x1 = std::min(full_frame_dim.xsize_blocks,
+                                     (tile_x0 + tx + 1) * kColorTileDimInBlocks);
           int32_t d_num_zeros[257] = {0};
           // TODO(veluca): this needs SIMD + fixed point adaptation, and/or
           // conversion to the new CfL algorithm.
           for (size_t y = y0; y < y1; ++y) {
-            const int16_t* JXL_RESTRICT row_m = jpeg_row(1, y);
-            const int16_t* JXL_RESTRICT row_s = jpeg_row(c, y);
+            const int16_t* JXL_RESTRICT row_m = accessor.BlockRow(1, y);
+            const int16_t* JXL_RESTRICT row_s = accessor.BlockRow(c, y);
             for (size_t x = x0; x < x1; ++x) {
               for (size_t coeffpos = 1; coeffpos < kDCTBlockSize; coeffpos++) {
                 const float scaled_m = row_m[x * kDCTBlockSize + coeffpos] *
                                        (1.0f / (1 << kCFLFixedPointPrecision)) *
-                                       scaled_qtable[64 * c + coeffpos];
+                                       globals.scaled_qtable[64 * c + coeffpos];
                 const float scaled_s =
                     kScale * row_s[x * kDCTBlockSize + coeffpos] +
                     (kOffset - kBase * kScale) * scaled_m;
@@ -1031,27 +1141,24 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
       coeff->ZeroFill();
     }
   }
-  // JPEG DC is from -1024 to 1023.
-  std::vector<size_t> dc_counts;
-  dc_counts.resize(2048);
-  size_t total_dc[3] = {};
-  for (size_t c : {1, 0, 2}) {
-    if (jpeg_data.components.size() == 1 && c != 1) {
+  if (jpeg_data.components.size() == 1) {
+    for (size_t c : {0, 2}) {
       for (auto& coeff : enc_state->coeffs) {
         coeff->ZeroFillPlane(c);
       }
       ZeroFillImage(&dc.Plane(c));
-      // Ensure no division by 0.
-      total_dc[c] = 1;
-      continue;
     }
-    size_t hshift = frame_header.chroma_subsampling.HShift(c);
-    size_t vshift = frame_header.chroma_subsampling.VShift(c);
-    ImageSB& map = (c == 0 ? shared.cmap.ytox_map : shared.cmap.ytob_map);
-    for (size_t group_index = 0; group_index < frame_dim.num_groups;
-         group_index++) {
-      const size_t gx = group_index % frame_dim.xsize_groups;
-      const size_t gy = group_index / frame_dim.xsize_groups;
+  }
+
+  auto convert_group = [&](const uint32_t group_index,
+                           const size_t /*thread*/) -> Status {
+    const size_t gx = group_index % frame_dim.xsize_groups;
+    const size_t gy = group_index / frame_dim.xsize_groups;
+    for (size_t c : {1, 0, 2}) {
+      if (jpeg_data.components.size() == 1 && c != 1) continue;
+      size_t hshift = frame_header.chroma_subsampling.HShift(c);
+      size_t vshift = frame_header.chroma_subsampling.VShift(c);
+      ImageSB& map = (c == 0 ? shared.cmap.ytox_map : shared.cmap.ytob_map);
       int32_t* coeffs[kMaxNumPasses];
       for (size_t i = 0; i < enc_state->coeffs.size(); i++) {
         coeffs[i] = enc_state->coeffs[i]->PlaneRow(c, group_index, 0).ptr32;
@@ -1060,26 +1167,25 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
       for (size_t by = gy * kGroupDimInBlocks;
            by < ysize_blocks && by < (gy + 1) * kGroupDimInBlocks; ++by) {
         if ((by >> vshift) << vshift != by) continue;
-        const int16_t* JXL_RESTRICT inputjpeg = jpeg_row(c, by >> vshift);
-        const int16_t* JXL_RESTRICT inputjpegY = jpeg_row(1, by);
+        const size_t by_g = patch_by0 + by;
+        const int16_t* JXL_RESTRICT inputjpeg =
+            accessor.BlockRow(c, by_g >> vshift);
+        const int16_t* JXL_RESTRICT inputjpegY = accessor.BlockRow(1, by_g);
         float* JXL_RESTRICT fdc = dc.PlaneRow(c, by >> vshift);
         const int8_t* JXL_RESTRICT cm =
-            map.ConstRow(by / kColorTileDimInBlocks);
+            map.ConstRow(by_g / kColorTileDimInBlocks - tile_y0);
         for (size_t bx = gx * kGroupDimInBlocks;
              bx < xsize_blocks && bx < (gx + 1) * kGroupDimInBlocks; ++bx) {
           if ((bx >> hshift) << hshift != bx) continue;
-          size_t base = (bx >> hshift) * kDCTBlockSize;
+          const size_t bx_g = patch_bx0 + bx;
+          size_t base = (bx_g >> hshift) * kDCTBlockSize;
           int idc;
-          if (DCzero) {
+          if (globals.dc_zero) {
             idc = inputjpeg[base];
           } else {
-            idc = inputjpeg[base] + 1024 / qt_dc[c];
+            idc = inputjpeg[base] + 1024 / globals.qt_dc[c];
           }
-          if (c == 1) {
-            dc_counts[std::min<uint32_t>(idc + 1024, 2047)]++;
-          }
-          total_dc[c]++;
-          fdc[bx >> hshift] = idc * dcquantization_r[c];
+          fdc[bx >> hshift] = idc * globals.dcquantization_r[c];
           if (c == 1 || !enc_state->cparams.force_cfl_jpeg_recompression ||
               !frame_header.chroma_subsampling.Is444()) {
             for (size_t y = 0; y < 8; y++) {
@@ -1088,18 +1194,18 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
               }
             }
           } else {
-            const int32_t scale =
-                ColorCorrelation::RatioJPEG(cm[bx / kColorTileDimInBlocks]);
+            const int32_t scale = ColorCorrelation::RatioJPEG(
+                cm[bx_g / kColorTileDimInBlocks - tile_x0]);
 
             for (size_t y = 0; y < 8; y++) {
               for (size_t x = 0; x < 8; x++) {
                 int coeffpos = y * 8 + x;
-                int Y = inputjpegY[kDCTBlockSize * bx + coeffpos];
-                int QChroma = inputjpeg[kDCTBlockSize * bx + coeffpos];
+                int Y = inputjpegY[kDCTBlockSize * bx_g + coeffpos];
+                int QChroma = inputjpeg[kDCTBlockSize * bx_g + coeffpos];
                 // Fixed-point multiply of CfL scale with quant table ratio
                 // first, and Y value second.
                 int coeff_scale =
-                    (scale * scaled_qtable[kDCTBlockSize * c + coeffpos] +
+                    (scale * globals.scaled_qtable[kDCTBlockSize * c + coeffpos] +
                      (1 << (kCFLFixedPointPrecision - 1))) >>
                     kCFLFixedPointPrecision;
                 int cfl_factor =
@@ -1111,73 +1217,35 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
             }
           }
           enc_state->progressive_splitter.SplitACCoefficients(
-              block, AcStrategy::FromRawStrategy(AcStrategyType::DCT), bx, by,
-              coeffs);
+              block, AcStrategy::FromRawStrategy(AcStrategyType::DCT), bx_g,
+              by_g, coeffs);
           for (size_t i = 0; i < enc_state->coeffs.size(); i++) {
             coeffs[i] += kDCTBlockSize;
           }
         }
       }
     }
-  }
-
-  auto& dct = enc_state->shared.block_ctx_map.dc_thresholds;
-  auto& num_dc_ctxs = enc_state->shared.block_ctx_map.num_dc_ctxs;
-
-  for (size_t i = 0; i < 3; i++) {
-    dct[i].clear();
-  }
-  // use more contexts for larger and higher quality images
-  int num_thresholds = CeilLog2Nonzero(total_dc[1]) -
-                       CeilLog2Nonzero(static_cast<unsigned>(
-                           qt[1] + qt[2] + qt[3] + qt[4] + qt[5])) -
-                       7;
-  // up to 8 buckets, based on luma only
-  num_thresholds = jxl::Clamp1(num_thresholds, 1, 7);
-  size_t cumsum = 0;
-  size_t cut = total_dc[1] / (num_thresholds + 1);
-  for (int j = 0; j < 2048; j++) {
-    cumsum += dc_counts[j];
-    if (cumsum > cut) {
-      dct[1].push_back(j - 1025);
-      cut = total_dc[1] * (dct[1].size() + 1) / (num_thresholds + 1);
-    }
-  }
-  num_dc_ctxs = dct[1].size() + 1;
-
-  auto& ctx_map = enc_state->shared.block_ctx_map.ctx_map;
-  ctx_map.clear();
-  ctx_map.resize(3 * kNumOrders * num_dc_ctxs, 0);
-
-  for (size_t i = 0; i < num_dc_ctxs; i++) {
-    // luma: one context per luma DC bucket
-    ctx_map[i] = i;
-    if (jpeg_data.components.size() == 1) {
-      // grayscale -> one context for all chroma
-      ctx_map[kNumOrders * num_dc_ctxs + i] =
-          ctx_map[2 * kNumOrders * num_dc_ctxs + i] = num_dc_ctxs;
-    } else {
-      // color -> multiple contexts per chroma component
-      ctx_map[kNumOrders * num_dc_ctxs + i] = num_dc_ctxs + i / 2;
-      ctx_map[2 * kNumOrders * num_dc_ctxs + i] =
-          num_dc_ctxs + (num_dc_ctxs - 1) / 2 + 1 + i / 2;
-    }
-  }
-  enc_state->shared.block_ctx_map.num_ctxs =
-      *std::max_element(ctx_map.begin(), ctx_map.end()) + 1;
-
-  JXL_ENSURE(enc_state->shared.block_ctx_map.num_ctxs <= 16);
+    return true;
+  };
+  JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, frame_dim.num_groups,
+                                ThreadPool::NoInit, convert_group,
+                                "ConvertJpegPatch"));
 
   // disable DC frame for now
   auto compute_dc_coeffs = [&](const uint32_t group_index,
                                size_t /* thread */) -> Status {
     const Rect r = enc_state->shared.frame_dim.DCGroupRect(group_index);
+    size_t modular_group_index = group_index;
+    if (enc_state->streaming_mode) {
+      JXL_ENSURE(group_index == 0);
+      modular_group_index = enc_state->dc_group_index;
+    }
     JXL_RETURN_IF_ERROR(enc_modular->AddVarDCTDC(frame_header, dc, r,
-                                                 group_index,
+                                                 modular_group_index,
                                                  /*nl_dc=*/false, enc_state,
                                                  /*jpeg_transcode=*/true));
     JXL_RETURN_IF_ERROR(enc_modular->AddACMetadata(
-        r, group_index, /*jpeg_transcode=*/true, enc_state));
+        r, modular_group_index, /*jpeg_transcode=*/true, enc_state));
     return true;
   };
   JXL_RETURN_IF_ERROR(RunOnPool(pool, 0, shared.frame_dim.num_dc_groups,
@@ -1185,6 +1253,24 @@ Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
                                 "Compute DC coeffs"));
 
   return true;
+}
+
+Status ComputeJPEGTranscodingData(const jpeg::JPEGData& jpeg_data,
+                                  const FrameHeader& frame_header, size_t x0,
+                                  size_t y0, ThreadPool* pool,
+                                  ModularFrameEncoder* enc_modular,
+                                  PassesEncoderState* enc_state) {
+  JXL_ENSURE(x0 % kBlockDim == 0 && y0 % kBlockDim == 0);
+  if (!enc_state->jpeg_globals) {
+    enc_state->jpeg_globals = jxl::make_unique<JpegTranscodeGlobals>();
+    JXL_RETURN_IF_ERROR(ComputeJpegTranscodeGlobals(
+        jpeg_data, frame_header, enc_modular, enc_state,
+        enc_state->jpeg_globals.get()));
+  }
+  FullFrameJpegAccessor accessor(jpeg_data, enc_state->jpeg_globals->jpeg_c_map);
+  return ConvertJpegPatch(jpeg_data, accessor, frame_header, x0 / kBlockDim,
+                          y0 / kBlockDim, pool, enc_modular, enc_state,
+                          *enc_state->jpeg_globals);
 }
 
 Status ComputeVarDCTEncodingData(const FrameHeader& frame_header,
@@ -1568,9 +1654,14 @@ Status ComputeEncodingData(
   PassesSharedState& shared = enc_state.shared;
   shared.metadata = metadata;
   if (enc_state.streaming_mode) {
+    // JPEG patches keep the frame's real chroma shifts: patch origins are
+    // DC-group aligned, so component block grids line up with the global
+    // ones. Pixel patches use zero shifts (their chroma is not subsampled
+    // at this stage).
     shared.frame_dim.Set(
         xsize, ysize, frame_header.group_size_shift,
-        /*max_hshift=*/0, /*max_vshift=*/0,
+        jpeg_data ? frame_header.chroma_subsampling.MaxHShift() : 0,
+        jpeg_data ? frame_header.chroma_subsampling.MaxVShift() : 0,
         mutable_frame_header.encoding == FrameEncoding::kModular,
         /*upsampling=*/1);
   } else {
@@ -1721,7 +1812,7 @@ Status ComputeEncodingData(
     }
     if (jpeg_data) {
       JXL_RETURN_IF_ERROR(ComputeJPEGTranscodingData(
-          *jpeg_data, frame_header, pool, &enc_modular, &enc_state));
+          *jpeg_data, frame_header, x0, y0, pool, &enc_modular, &enc_state));
     } else {
       // VarDCT operates in floating-point frequency space and cannot represent
       // non-finite sample values (e.g. NaN/Inf inputs or nonlinear transfer
@@ -1877,7 +1968,7 @@ bool CanDoStreamingEncoding(const CompressParams& cparams,
   if (!BufferingAllowsStreaming(cparams, frame_data.xsize, frame_data.ysize)) {
     return false;
   }
-  if (frame_data.IsJPEG()) {
+  if (frame_data.IsJPEG() && !frame_data.CanStreamJpeg()) {
     return false;
   }
   if (cparams.noise == Override::kOn || cparams.patches == Override::kOn) {
@@ -1910,10 +2001,15 @@ bool CanDoStreamingEncoding(const CompressParams& cparams,
       return false;
     }
   }
-  ColorTransform ok_color_transform =
-      cparams.modular_mode ? ColorTransform::kNone : ColorTransform::kXYB;
-  if (cparams.color_transform != ok_color_transform) {
-    return false;
+  // JPEG frames use the JPEG color transform (kYCbCr or kNone), which the
+  // transcoding path handles directly; the XYB requirement below applies
+  // to pixel input only.
+  if (!frame_data.IsJPEG()) {
+    ColorTransform ok_color_transform =
+        cparams.modular_mode ? ColorTransform::kNone : ColorTransform::kXYB;
+    if (cparams.color_transform != ok_color_transform) {
+      return false;
+    }
   }
   return true;
 }
@@ -2055,16 +2151,20 @@ void RemoveUnusedHistograms(EntropyEncodingData& codes) {
 
 StatusOr<std::unique_ptr<BitWriter>> OutputAcGlobal(
     PassesEncoderState& enc_state, const FrameDimensions& frame_dim,
-    AuxOut* aux_out) {
+    ModularFrameEncoder* enc_modular, AuxOut* aux_out) {
   JXL_ENSURE(frame_dim.num_groups > 1);
   JxlMemoryManager* memory_manager = enc_state.memory_manager();
   std::unique_ptr<BitWriter> writer =
       jxl::make_unique<BitWriter>(memory_manager);
   {
+    // Encode the dequant matrices (custom for JPEG transcoding; the
+    // all-default bit alone for pixel input).
+    JXL_RETURN_IF_ERROR(DequantMatricesEncode(
+        memory_manager, enc_state.shared.matrices, writer.get(), LayerType::Ac,
+        aux_out, enc_modular));
     size_t num_histo_bits = CeilLog2Nonzero(frame_dim.num_groups);
     JXL_RETURN_IF_ERROR(
-        writer->WithMaxBits(num_histo_bits + 1, LayerType::Ac, aux_out, [&] {
-          writer->Write(1, 1);  // default dequant matrices
+        writer->WithMaxBits(num_histo_bits, LayerType::Ac, aux_out, [&] {
           writer->Write(num_histo_bits, frame_dim.num_dc_groups - 1);
           return true;
         }));
@@ -2264,10 +2364,12 @@ JXL_NOINLINE Status EncodeFrameStreaming(
       global_group_codes[1 + i] = std::move(group_codes[1]);
       for (size_t j = 3; j < group_codes.size(); j++) {
         FrameDimensions patch_dim;
-        patch_dim.Set(xsize, ysize, frame_header.group_size_shift,
-                      /*max_hshift=*/0, /*max_vshift=*/0,
-                      frame_header.encoding == FrameEncoding::kModular,
-                      /*upsampling=*/1);
+        patch_dim.Set(
+            xsize, ysize, frame_header.group_size_shift,
+            jpeg_data ? frame_header.chroma_subsampling.MaxHShift() : 0,
+            jpeg_data ? frame_header.chroma_subsampling.MaxVShift() : 0,
+            frame_header.encoding == FrameEncoding::kModular,
+            /*upsampling=*/1);
         size_t global_ac_idx =
             enc_modular->ComputeStreamingAbsoluteAcGroupId(i, j - 3, patch_dim);
         JXL_RETURN_IF_ERROR(group_codes[j]->Shrink());
@@ -2279,7 +2381,8 @@ JXL_NOINLINE Status EncodeFrameStreaming(
   if (frame_header.encoding == FrameEncoding::kVarDCT) {
     JXL_ASSIGN_OR_RETURN(
         std::unique_ptr<BitWriter> writer,
-        OutputAcGlobal(*enc_state, frame_header.ToFrameDimensions(), aux_out));
+        OutputAcGlobal(*enc_state, frame_header.ToFrameDimensions(),
+                       enc_modular.get(), aux_out));
     JXL_RETURN_IF_ERROR(writer->Shrink());
     if (streaming) {
       JXL_RETURN_IF_ERROR(write_group_section(std::move(*writer).TakeBytes()));

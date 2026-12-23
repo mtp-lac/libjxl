@@ -31,6 +31,22 @@ namespace jxl {
 
 struct AuxOut;
 
+// Frame-global JPEG transcoding state, computed once per frame (on the
+// first patch in streaming mode) and reused by every patch conversion:
+// quant table conversion, DC thresholds and the block context map (the
+// latter two live in PassesSharedState::block_ctx_map).
+struct JpegTranscodeGlobals {
+  // Per-channel quant table ratios for chroma-from-luma, in JXL channel
+  // order, transposed layout (kDCTBlockSize entries per channel).
+  std::vector<int32_t> scaled_qtable;
+  std::array<int32_t, 3> qt_dc = {};
+  float dcquantization_r[3] = {};
+  // JXL channel -> JPEG component index.
+  std::array<int, 3> jpeg_c_map = {};
+  bool dc_zero = false;
+  bool use_cfl = false;
+};
+
 // Contains encoder state.
 struct PassesEncoderState {
   explicit PassesEncoderState(JxlMemoryManager* memory_manager)
@@ -72,6 +88,9 @@ struct PassesEncoderState {
   float b_qm_multiplier = 1.0f;
 
   ImageF initial_quant_masking1x1;
+
+  // JPEG transcoding globals; set on first use for JPEG frames.
+  std::unique_ptr<JpegTranscodeGlobals> jpeg_globals;
 
   JxlMemoryManager* memory_manager() const { return shared.memory_manager; }
 };
